@@ -239,6 +239,7 @@ class Fold:
         self.entry, self.exit, self.calibrators, self.thresholds, self.payoffs = {},{},{},{},{}
         self.exit_thresholds = {}
         self.calibration_log = []
+        self.exit_tuning_log=[]
         self.regime_boundary = float(fit.atr_bp.median())
         for side in SIDES:
             y = fit["y_"+side].to_numpy(int)
@@ -248,8 +249,17 @@ class Fold:
             actual = tune["exit_"+side+"_y"].to_numpy(bool)
             eth = np.unique(np.quantile(ep,[0,.5,.75,.9]))
             # Choose threshold with largest balanced accuracy on earlier timestamps.
-            score = lambda v: ((ep[actual]>=v).mean() if actual.any() else 0) + ((ep[~actual]<v).mean() if (~actual).any() else 0)
+            def score(v):
+                by_class=[]
+                if actual.any():
+                    by_class.append((ep[actual]>=v).mean())
+                if (~actual).any():
+                    by_class.append((ep[~actual]<v).mean())
+                return float(np.mean(by_class))
             self.exit_thresholds[side] = float(max(eth,key=lambda v:(score(v),v)))
+            for cut in eth:
+                self.exit_tuning_log.append(dict(side=side,threshold=float(cut),
+                    balanced_accuracy=score(cut),n=len(actual),selected=float(cut)==self.exit_thresholds[side]))
             for kind in self.kinds:
                 key = (kind,side)
                 self.entry[key] = classifier(x,y,kind,seed)
@@ -358,13 +368,20 @@ def fit_predict_fold(source,feature_cols,roles,quarter,seed=BASE_SEED,primary=15
             f,_ = gather(source,[*shuffle_cols,"atr_bp",*TARGETS],coins,a,b,b-MAX_HORIZON_MS,FIT_CAP,seed)
             # Keep the real fit's full target eligibility test before projecting
             # unused auxiliary labels out of the shuffled control.
-            f=f.dropna(subset=list(TARGETS))[[*dict.fromkeys([*KEY,*shuffle_cols,"atr_bp",*needed])]].reset_index(drop=True)
+            retained=list(dict.fromkeys([*KEY,*shuffle_cols,"atr_bp",*needed]))
+            f=f.dropna(subset=list(TARGETS))[retained].reset_index(drop=True)
             shparts.append(shuffle_targets(f,seed+j))
         shuffled = Fold(*shparts,shuffle_cols,seed,primary,control=True)
     meta = dict(quarter=str(quarter),oos_start_ms=start,oos_end_ms=end,first_ms=first,
                 fit_end_ms=fit_end,cal_end_ms=cal_end,purge_embargo_ms=MAX_HORIZON_MS,
                 row_counts_fit_cal_tune=counts,screened=[ns,len(screened)],feature_rank=rank,
                 seed=seed,primary=primary,selected=cols)
+    meta["sampled_rows_by_training_coin"]={
+        block:{coin:int(n) for coin,n in part.coin.value_counts().reindex(coins,fill_value=0).items()}
+        for block,part in zip(("fit","calibration","tuning"),parts)}
+    if shuffled is not None:
+        meta["shuffle_selected"]=shuffled.cols
+        meta["shuffle_design"]="permute target tuples within coin and UTC calendar month independently inside each past block; seeds seed,seed+1,seed+2"
     return fold,shuffled,meta
 
 
@@ -400,6 +417,7 @@ class RegimeFold:
         self.cols=list(dict.fromkeys([*low.cols,*high.cols]))
         self.primary=low.primary
         self.calibration_log=[dict(**r,regime=g) for g,f in self.groups.items() for r in f.calibration_log]
+        self.exit_tuning_log=[dict(**r,regime=g) for g,f in self.groups.items() for r in f.exit_tuning_log]
         self.thresholds={f"{g}:{k}":v for g,f in self.groups.items() for k,v in f.thresholds.items()}
         self.exit_thresholds={f"{g}:{k}":v for g,f in self.groups.items() for k,v in f.exit_thresholds.items()}
 

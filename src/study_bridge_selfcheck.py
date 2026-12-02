@@ -29,6 +29,7 @@ class FixtureMarket(Market):
         self.execution={}
         self.unverified=set()
         self.source_digests={}
+        self.raw_input_parity={}
         begin=int(pd.Timestamp("2019-12-31T12:00Z").timestamp()*1000)
         count=1500
         rng=np.random.default_rng(905)

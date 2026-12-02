@@ -144,33 +144,39 @@ def update_registry(root,version,quarters):
     config_ids=set(read_json(keys_path,{}).get("ids",[]))
     for q in quarters:
         a,b=quarter_period(q)
-        path=root/"results"/version/q/"model_fit_registry.jsonl"
-        if not path.is_file():
-            continue
-        guard(a,b-1)
-        with path.open(encoding="utf-8") as file:
-            for idx,line in enumerate(file,1):
-                if not line.strip():
-                    continue
-                r=json.loads(line)
-                config=str(r.get("id",""))
-                if not config:
-                    raise ValueError(f"{q} registry row {idx} missing config identity")
-                if r.get("counts_as_config") is True:
-                    material=r.get("config_key")
-                    if not material and "parameters" in r:
-                        canonical=json.dumps([version,r.get("stage"),r["parameters"]],sort_keys=True,separators=(",",":"))
-                        material=hashlib.sha256(canonical.encode()).hexdigest()
-                    config_ids.add(str(material or config))
-                family=r.get("stage","")
-                key=f"{version}|{q}|{family}|{config}|{r.get('regime','')}|{r.get('role','training')}|{idx}"
-                row=dict(record_id=key,version=version,fold=q,role=r.get("role","training"),family=family,
-                         parameters=json.dumps({k:r[k] for k in ("id","config_key","model","variant","param","parameters","regime","counts_as_config") if k in r},sort_keys=True),
-                         metric="net_bp",value=r.get("net_bp"),verdict=r.get("verdict","UNSURE"),reason=r.get("reason",""))
-                clean={k:"" if v is None else str(v) for k,v in row.items()}
-                if key in rows and clean!=rows[key]:
-                    raise ValueError(f"{q}: registry conflict at row {idx}")
-                rows[key]=clean
+        folder=root/"results"/version/q
+        paths=sorted([*folder.glob("failed_*_model_fit_registry.jsonl"),*folder.glob("checkpoint_*_model_fit_registry.jsonl")])
+        main=folder/"model_fit_registry.jsonl"
+        if main.is_file():
+            paths.append(main)
+        for path in paths:
+            guard(a,b-1)
+            with path.open(encoding="utf-8") as file:
+                for idx,line in enumerate(file,1):
+                    if not line.strip():
+                        continue
+                    r=json.loads(line)
+                    config=str(r.get("id",""))
+                    if not config:
+                        raise ValueError(f"{q} registry row {idx} missing config identity")
+                    if r.get("counts_as_config") is True:
+                        material=r.get("config_key")
+                        if not material and "parameters" in r:
+                            canonical=json.dumps([version,r.get("stage"),r["parameters"]],sort_keys=True,separators=(",",":"))
+                            material=hashlib.sha256(canonical.encode()).hexdigest()
+                        config_ids.add(str(material or config))
+                    family=r.get("stage","")
+                    key=f"{version}|{q}|{path.name}|{family}|{config}|{r.get('regime','')}|{r.get('role','training')}|{idx}"
+                    origin=("Failed attempt" if path.name.startswith("failed_") else
+                            "Pre-audit checkpoint" if path.name.startswith("checkpoint_") else "Completed attempt")
+                    row=dict(record_id=key,version=version,fold=q,role=r.get("role","training"),family=family,
+                             parameters=json.dumps({k:r[k] for k in ("id","config_key","model","variant","param","parameters","regime","counts_as_config") if k in r},sort_keys=True),
+                             metric="net_bp",value=r.get("net_bp"),verdict=r.get("verdict","UNSURE"),
+                             reason=f"{origin} {path.name}. "+r.get("reason",""))
+                    clean={k:"" if v is None else str(v) for k,v in row.items()}
+                    if key in rows and clean!=rows[key]:
+                        raise ValueError(f"{q}: registry conflict at row {idx}")
+                    rows[key]=clean
         observed=root/"results"/version/q/"pc_stats.json"
         if observed.is_file():
             guard(a,b-1)

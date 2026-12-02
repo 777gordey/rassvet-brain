@@ -106,6 +106,11 @@ def fold(unit,plan,tag,work):
                 has_pullback=bool(extras.get("has_pullback")),horizon_selection=bool(extras.get("horizon_selection")),regime_split=bool(plan.get("regime_split")))
     def provisional(path):
         upload(tag,Path(path))
+        registry=out/"model_fit_registry.jsonl"
+        if registry.is_file():
+            snapshot=work/("REGISTRY_CHECKPOINT_"+version+"_"+quarter+".jsonl")
+            shutil.copyfile(registry,snapshot)
+            upload(tag,snapshot)
     try:
         bundle.run(quarter,out,on_provisional=provisional,**kwargs)
         if time.time()>datetime(2026,12,2,20,30,tzinfo=timezone.utc).timestamp():

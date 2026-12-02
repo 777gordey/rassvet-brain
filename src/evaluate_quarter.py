@@ -168,9 +168,23 @@ def tune(rows,bars_for,first,last,fold,roles,ticks,seed,version,commit,registry,
         net=None if pd.isna(r.net_bp) else r.net_bp
         registry.add("past_exit",dict(variant=r.variant,param=val,regime=r.regime),
             n=r.n,net=net,count=r.regime=="all",reason="earlier training-role validation")
-    del runs
-    valid=[Policy(f"v{v}",v,settings[v]) for v in range(1,8)]
-    check=replay(policies=valid,**common)
+    # Each constant-parameter account already replayed the same event IDs, ticks,
+    # costs and past clock. Only a genuinely new low/high combination needs
+    # another traversal of the remote 1s/1m inputs.
+    by_setting={(a.policy.variant,a.policy.setting["low"]):a for a in runs}
+    check=[]
+    missing=[]
+    variants=range(1,8) if forced is None else (int(forced),)
+    for candidate in variants:
+        chosen=settings[candidate]
+        old=by_setting.get((candidate,chosen["low"]))
+        if chosen["low"]==chosen["high"] and old is not None:
+            check.append(old)
+        else:
+            missing.append(Policy(f"v{candidate}",candidate,chosen))
+    if missing:
+        check.extend(replay(policies=missing,**common))
+    del runs,by_setting
     v=choose_selected(check,forced)
     best=next(a for a in check if a.policy.variant==v)
     threshold=monitor_thresholds(best)
@@ -246,6 +260,14 @@ def evaluate_quarter(events,feature_cols,bars_for,quarter,roles,output_dir,*,tic
         for row in fold.calibration_log:
             registry.add("past_entry",dict(model=row["kind"],side=row["side"],threshold=row["threshold"],regime=row.get("regime","pooled")),
                          n=row["n"],net=row["net_bp"],reason="calibrated probability and positive expected value")
+        for r in fold.exit_tuning_log:
+            registry.add("past_learned_exit",dict(side=r["side"],threshold=r["threshold"],regime=r.get("regime","pooled")),
+                         n=r["n"],verdict="KEEP" if r["selected"] else "KILL",
+                         reason=f"earlier balanced accuracy {r['balanced_accuracy']:.9g}")
+        if shuffle is not None:
+            for r in shuffle.calibration_log:
+                registry.add("shuffle_past_entry",dict(model=r["kind"],side=r["side"],threshold=r["threshold"],regime=r.get("regime","pooled")),
+                             n=r["n"],net=r["net_bp"],count=False,reason="past fit of negative control")
         for f,score in fit["feature_rank"]:
             registry.add("feature_screen",dict(feature=f,train_abs_correlation=score),count=False,
                 verdict="KEEP" if f in fold.cols else "KILL",reason="within fit only, rank by net long/short relation")
@@ -338,7 +360,11 @@ def evaluate_quarter(events,feature_cols,bars_for,quarter,roles,output_dir,*,tic
                     # failure must not discard them or suppress the raw-prefix audit.
                     doc["provisional_diagnostic"]=dict(file=provisional.name,callback_status="FAILED",
                                                         reason=f"{type(exc).__name__}: {exc}"[:700])
-            audit_cols=list(dict.fromkeys([*fold.cols,"atr_bp",*(["pullback_state"] if has_pullback else [])]))
+            available=(set(events.columns) if isinstance(events,pd.DataFrame) else getattr(events,"available_columns",None))
+            state_inputs=(["pullback_state"] if has_pullback else [])
+            if available is not None and "is_event" in available:
+                state_inputs.append("is_event")
+            audit_cols=list(dict.fromkeys([*fold.cols,"atr_bp",*state_inputs]))
             try:
                 doc["truncation"]=obs.truncate_check(truncate_features,audit_cols,events)
             except Exception as exc:

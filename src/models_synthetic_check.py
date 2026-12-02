@@ -136,7 +136,7 @@ def parquet_inputs(frame,clock,roles,ticks,folder,trunc):
     return FoldInputs(parts,[native_name,"atr_bp"],ticks=ticks,roles=roles,truncate=prefix)
 
 
-def run(regime=False,choose_horizon=False,parquet=False):
+def run(regime=False,choose_horizon=False,parquet=False,unlock=False):
     warnings.filterwarnings("ignore",message="X does not have valid feature names")
     label_benchmark=check_targets()
     frame,clock,roles,trunc=fixtures()
@@ -149,7 +149,8 @@ def run(regime=False,choose_horizon=False,parquet=False):
             assert preview["status"]=="RAW_PREFIX_AUDIT_PENDING" and not preview["discovery_gate_evaluated"]
             assert not (Path(tmp)/"pc_stats.json").exists()
             provisional.append((preview,perf_counter()-start_time))
-        opts=dict(sim_commit="SYNTHETIC",has_pullback=True,regime_split=regime,horizon_selection=choose_horizon,on_provisional=capture)
+        opts=dict(sim_commit="SYNTHETIC",has_pullback=True,regime_split=regime,horizon_selection=choose_horizon,
+                  on_provisional=capture,forced_variant=None if unlock else 1)
         if parquet:
             inp=parquet_inputs(frame,clock,roles,ticks,tmp,trunc)
             result=inp.run("2021Q2",tmp,**opts)
@@ -188,7 +189,7 @@ def run(regime=False,choose_horizon=False,parquet=False):
         if choose_horizon:
             assert result["horizon_selection"]["winner_m"]==60
             report["horizon_winner_m"]=60
-        dest=Path(__file__).with_name("model_synthetic_parquet.json" if parquet else "model_synthetic_regime.json" if regime else "model_synthetic_horizon.json" if choose_horizon else "model_synthetic_integration.json")
+        dest=Path(__file__).with_name("model_synthetic_exits.json" if unlock else "model_synthetic_parquet.json" if parquet else "model_synthetic_regime.json" if regime else "model_synthetic_horizon.json" if choose_horizon else "model_synthetic_integration.json")
         dest.write_text(json.dumps(report,indent=2),encoding="utf-8")
         print(json.dumps(report))
 
@@ -198,5 +199,6 @@ if __name__=="__main__":
     parser.add_argument("--regime",action="store_true")
     parser.add_argument("--horizon",action="store_true")
     parser.add_argument("--parquet",action="store_true")
+    parser.add_argument("--unlock-exits",action="store_true")
     args=parser.parse_args()
-    run(args.regime,args.horizon,args.parquet)
+    run(args.regime,args.horizon,args.parquet,args.unlock_exits)

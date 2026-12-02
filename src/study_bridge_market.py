@@ -53,6 +53,25 @@ class Package:
         self.sha=sha
 
 
+def matrix_funding(base, funding, year):
+    """Reproduce matrix.inputs' second pass over older producer minute editions."""
+    if "funding_settlement" in base and base.funding_settlement.notna().any():
+        return "present_in_producer_minutes"
+    if funding.empty:
+        return "missing_settlement_source"
+    times=pd.to_datetime(funding.funding_ms,unit="ms",utc=True)
+    window=times.dt.year.between(year-1,year+1)
+    observations=funding.loc[window].set_index(pd.DatetimeIndex(times[window])).rate.sort_index()
+    observations=observations[~observations.index.duplicated(keep="last")]
+    if observations.empty:
+        return "missing_settlement_source"
+    visible=observations.index.ceil("min")
+    base["funding_settlement"]=observations.groupby(visible).sum().reindex(base.index,fill_value=0)
+    change=observations.diff().set_axis(visible).groupby(level=0).last()
+    base["funding_change"]=change.reindex(base.index,method="ffill",tolerance=pd.Timedelta("24h"))
+    return "matrix_inputs_fallback_from_sealed_funding"
+
+
 def _read_range(cache,part,clock,first,last,columns=None):
     """Limit both network parquet column chunks and decoded rows to the requested range."""
     guard(part["start_ms"],part["end_ms"])
@@ -110,13 +129,40 @@ class Market:
         self.unverified=set()
         self.source_digests={}
         self.execution={}
+        self.raw_input_parity={}
+        self.matrix_funding_inputs={}
+
+    def compare_base(self,c,year,ours,src):
+        ix=ours.index.intersection(src.index)
+        fields={}
+        for field in ("open","high","low","close","volume","quote_volume","trades",
+                      "taker_buy_volume","mark_price","index_price","tick_size","funding_rate","funding_change"):
+            if field not in ours or field not in src:
+                fields[field]=dict(own_column=field in ours,supplied_column=field in src)
+                continue
+            x=ours.loc[ix,field].to_numpy(dtype=float)
+            y=src.loc[ix,field].to_numpy(dtype=float)
+            a,b=np.isfinite(x),np.isfinite(y)
+            both=a&b&(x!=y)
+            fields[field]=dict(finite_different=int(both.sum()),own_missing=int((~a&b).sum()),
+                               supplied_missing=int((a&~b).sum()),
+                               max_abs_delta=float(np.abs(x[both]-y[both]).max()) if both.any() else 0.)
+        self.raw_input_parity[f"{c}:{year}"]=dict(common_rows=len(ix),own_only=len(ours.index)-len(ix),
+                                                supplied_only=len(src.index)-len(ix),fields=fields)
 
     def markers(self,c):
         m=self.plan.get("layer_markers",{}).get(c,{})
         return {m["layer"]:m} if isinstance(m,dict) and m.get("layer") in {"L1","L2","L3","L4"} else m
 
     def producer(self,c,y):
-        return self.plan.get("study_plans",{}).get(f"{c}:{y}",{})
+        source=self.plan.get("study_plans",{}).get(f"{c}:{y}",{})
+        if source:
+            if source.get("feature_commit") and source["feature_commit"]!=self.plan["study_sha"]:
+                raise ValueError(f"{c}/{y}: producer plan uses a different feature commit")
+            assigned=set(self.fit_coins)
+            if set(source.get("peers",[]))-assigned:
+                raise ValueError(f"{c}/{y}: producer peers include nontraining instrument")
+        return source
 
     def provider(self,c,y,lo,hi,columns=None):
         """Producer raw OHLCV (right-close timestamp), cryptographically pinned by release digest."""
@@ -275,10 +321,16 @@ class Market:
                 aa,bb=year_bounds(int(archive_year))
                 exact=self.provider(c,int(archive_year),aa,min(bb+1,cutoff+1))
                 fallback=g.drop(columns=["tick_size"],errors="ignore")
+                if exact is not None:
+                    self.compare_base(c,archive_year,g,exact)
                 pieces.append(exact if exact is not None else fallback)
             original=pd.concat(pieces).sort_index()
             if original.index.has_duplicates:
                 raise ValueError("Overlapping exact producer minute years")
+            funding_source=matrix_funding(original,funding,y)
+            self.matrix_funding_inputs[f"{c}:{y}"]=funding_source
+            if funding_source=="missing_settlement_source":
+                self.unverified.add(f"{c}:{y}:missing_producer_funding_fallback")
             # matrix.publish enriches the full previous history using THIS
             # shard's markers/year, and uses the raw, already produced base.
             return self.pkg.layers.enrich_minutes(markers,c,y,original)
@@ -287,8 +339,8 @@ class Market:
             out.append(self.pkg.layers.enrich_minutes(markers,c,int(year),g))
         return pd.concat(out)
 
-    def seconds_days(self,c,year,minute):
-        yield from self.pkg.layers.load_layers(self.markers(c),c,year,minute)
+    def seconds_days(self,c,year,minute,markers=None):
+        yield from self.pkg.layers.load_layers(self.markers(c) if markers is None else markers,c,year,minute)
 
 
 def atr(package,minute):

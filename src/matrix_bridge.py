@@ -48,14 +48,15 @@ def _markers_present(market,coin):
 
 class Seconds:
     """Verified native days, kept as projected parquet; bounded current-day + forward halo."""
-    def __init__(self,market,coin,minute,work,first,stop):
+    def __init__(self,market,coin,minute,work,first,stop,producer_features=False):
         self.files={}
         self.groups={}
         self.first=first
         self.stop=stop
         self.work=Path(work)/"second_days"
         self.work.mkdir(parents=True,exist_ok=True)
-        if not _markers_present(market,coin):
+        self.producer_features=producer_features
+        if not producer_features and not _markers_present(market,coin):
             return
         for year in range(as_time(first).year,as_time(stop-1).year+1):
             a,b=year_bounds(year)
@@ -64,7 +65,8 @@ class Seconds:
                 continue
             # Include the observed close immediately preceding a verified day.
             m=minute.loc[as_time(max(0,lo-MIN)):as_time(hi)]
-            for block in market.seconds_days(coin,year,m):
+            marks=market.producer(coin,year).get("markers",{}) if producer_features else None
+            for block in market.seconds_days(coin,year,m,marks):
                 if block.empty:
                     continue
                 t=ms(block.index)-1000
@@ -146,21 +148,30 @@ def _native_parts(market,minute,seconds,coin,year,version,a,b,ctx,supplied,bundl
         spill_bytes=min(2_000_000_000,int(shutil.disk_usage(market.work).free*.32)) if audited(market.pkg.features) else 80_000_000
         chunk=max(1,spill_bytes//(4*ncols))
         output_chunk=max(1,80_000_000//(4*ncols))
-        for i in range(0,len(index),chunk):
-            wanted=index[i:i+chunk]
-            hi=int(ms(wanted)[-1])
-            with spooled(market.pkg.features,base.loc[:wanted[-1]],tf,_context(market.pkg,ctx,tf,hi),wanted,market.work) as full:
-                if full.columns.has_duplicates or not all(k.startswith(f"F_{tf}__") for k in full):
-                    raise ValueError("Nonfeature or duplicate column emitted by pinned feature package")
-                features=full.columns.tolist()
-                for j in range(0,len(full),output_chunk):
-                    raw=full.iloc[j:j+output_chunk].copy(deep=supplied is not None)
-                    if supplied is not None:
-                        raw=supplied.overlay(raw,tf)
-                    raw.insert(0,"decision_ms",ms(raw.index))
-                    bundles.add(raw.reset_index(drop=True),"native",tf,feature_cols=features)
-                    del raw
-            gc.collect()
+        # STUDY v2 runs its fine-clock feature kernel separately on each verified
+        # DATA day. Replicate those resets for supplied features; BRAIN's own
+        # fine-clock branch preserves contiguous history across verified days.
+        markers=(index-pd.Timedelta(milliseconds=1)).normalize() if (tf in FINE and supplied is not None) else np.zeros(len(index))
+        for value in pd.unique(markers):
+            part=index[markers==value]
+            for i in range(0,len(part),chunk):
+                wanted=part[i:i+chunk]
+                hi=int(ms(wanted)[-1])
+                history=base.loc[:wanted[-1]]
+                if tf in FINE and supplied is not None:
+                    history=history.loc[history.index>value]
+                with spooled(market.pkg.features,history,tf,_context(market.pkg,ctx,tf,hi),wanted,market.work) as full:
+                    if full.columns.has_duplicates or not all(k.startswith(f"F_{tf}__") for k in full):
+                        raise ValueError("Nonfeature or duplicate column emitted by pinned feature package")
+                    features=full.columns.tolist()
+                    for j in range(0,len(full),output_chunk):
+                        raw=full.iloc[j:j+output_chunk].copy(deep=supplied is not None)
+                        if supplied is not None:
+                            raw=supplied.overlay(raw,tf)
+                        raw.insert(0,"decision_ms",ms(raw.index))
+                        bundles.add(raw.reset_index(drop=True),"native",tf,feature_cols=features)
+                        del raw
+                gc.collect()
         total.append(tf)
     return total
 
@@ -218,13 +229,17 @@ def _funding_labels(market,coin,minute,first,last):
     return g.rename(columns={"funding_ms":"ts_ms"}),int(use_proxy.sum()),len(f)-len(g)
 
 
-def _event_parts(market,minute,seconds,coin,year,version,a,b,tick,grid_ms,supplied,bundles,diag):
+def _event_parts(market,minute,seconds,feature_seconds,coin,year,version,a,b,tick,grid_ms,supplied,bundles,diag):
     step=MIN if version=="v1" else 5000
     tf="1m" if version=="v1" else "5s"
-    base=_native(market.pkg,minute,seconds,tf,b-1)
+    base=_native(market.pkg,minute,feature_seconds,tf,b-1)
     if base.empty:
         raise ValueError(f"{coin}/{year}: no actual {tf} scanner clock")
-    state=state_series(market.pkg,base,tf)
+    if version=="v2" and supplied is not None:
+        day_index=(base.index-pd.Timedelta(milliseconds=1)).normalize()
+        state=pd.concat([state_series(market.pkg,g,tf) for _,g in base.groupby(day_index,sort=False)])
+    else:
+        state=state_series(market.pkg,base,tf)
     all_times=base.index[(ms(base.index)>=a)&(ms(base.index)<b)]
     ready=all_times[ms(all_times)>=grid_ms]
     diag["scanner_excluded_before_grid"]=len(all_times)-len(ready)
@@ -306,11 +321,16 @@ def _build(unit,plan,tag,workdir,upload,market):
     if version=="v2" and not seconds.files:
         raise ValueError(f"{coin}/{year}: no verified DATA L3 for a 5s decision clock")
     supplied=Supplied(market,coin,year,version) if source=="study" else None
+    feature_seconds=seconds
+    if version=="v2" and source=="study":
+        feature_seconds=Seconds(market,coin,minute,Path(workdir)/"feature_l3",a,b,producer_features=True)
+        if not feature_seconds.files:
+            raise ValueError(f"{coin}/{year}: supplied v2 feature inputs lack their verified producer L3 days")
     bundles=Bundles(coin,year,version,source,market.pkg.sha,tag,Path(workdir)/"members",upload)
     diag=defaultdict(int)
     try:
-        times=_native_parts(market,minute,seconds,coin,year,version,a,b,ctx,supplied,bundles)
-        ev=_event_parts(market,minute,seconds,coin,year,version,a,b,tick,grid,supplied,bundles,diag)
+        times=_native_parts(market,minute,feature_seconds,coin,year,version,a,b,ctx,supplied,bundles)
+        ev=_event_parts(market,minute,seconds,feature_seconds,coin,year,version,a,b,tick,grid,supplied,bundles,diag)
         for day in sorted(seconds.files):
             if not a<=day*DAY<b:
                 continue
@@ -328,6 +348,8 @@ def _build(unit,plan,tag,workdir,upload,market):
                study_sha=market.pkg.sha,events=ev,timeframes=times,l3_days=len(seconds.files),
                first_available_minute_ms=int(ms(minute.index)[0]),tick=tick,tick_available_ms=grid,
                unverified_source_inputs=sorted(market.unverified),producer_minute_sha256=market.source_digests,
+               raw_input_overlap=market.raw_input_parity,
+               matrix_funding_inputs=getattr(market,"matrix_funding_inputs",{}),
                **dict(diag),**(supplied.diagnostics() if supplied else {}))
     return [*bundles.result,trace]
 
@@ -369,8 +391,10 @@ def _checker(market,workdir):
                 fine_needed=any(tf in FINE for tf in grouped) or market.plan.get("matrix_version","v1")=="v2"
                 sec=None
                 if fine_needed:
+                    source_v2=market.mode=="study" and market.plan.get("matrix_version","v1")=="v2"
+                    start=year_bounds(int(year))[0] if source_v2 else max(0,int(ms(minute.index)[0])-MIN)
                     sec=Seconds(market,coin,minute,Path(workdir)/f"audit_{coin}_{year}",
-                                max(0,int(ms(minute.index)[0])-MIN),min(SEAL+1,last+1))
+                                start,min(SEAL+1,last+1),producer_features=source_v2)
                 memo={}
                 for t in yr.decision_ms.sort_values():
                     when=as_time(t)
@@ -388,6 +412,8 @@ def _checker(market,workdir):
                             row.update(dict.fromkeys(cols,np.nan))
                             continue
                         known=native.index[-1]
+                        if tf in FINE and market.mode=="study":
+                            native=native.loc[native.index>(known-pd.Timedelta(milliseconds=1)).normalize()]
                         if _expiry(market.pkg,tf,known)<=when:
                             row.update(dict.fromkeys(cols,np.nan))
                             continue
@@ -413,6 +439,8 @@ def _checker(market,workdir):
                     if states:
                         tf="5s" if market.plan.get("matrix_version","v1")=="v2" else "1m"
                         bars=_native(market.pkg,past,sec,tf,int(t))
+                        if tf in FINE and market.mode=="study":
+                            bars=bars.loc[bars.index>(when-pd.Timedelta(milliseconds=1)).normalize()]
                         if not bars.empty and bars.index[-1]==when:
                             f=state_series(market.pkg,bars,tf).iloc[-1]
                             row.update({"is_cusum":int(f.cusum),"is_swing":int(f.swing),"is_event":int(f.cusum or f.swing),

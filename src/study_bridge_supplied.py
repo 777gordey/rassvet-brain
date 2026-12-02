@@ -118,6 +118,12 @@ class Supplied:
             return computed
         idx=ms(computed.index)
         present=pd.Series(False,index=computed.index)
+        previous=computed.shift(1)
+        previous_valid=np.zeros(len(computed),dtype=bool)
+        if len(computed)>1:
+            next_close=(computed.index[:-1]+pd.DateOffset(months=1) if tf=="1M" else
+                        computed.index[:-1]+pd.Timedelta(seconds=self.market.pkg.features.FIXED[tf]))
+            previous_valid[1:]=next_close==computed.index[1:]
         for row in self.rows:
             if row["kind"]!="features" or row["timeframe"]!=tf:
                 continue
@@ -157,8 +163,8 @@ class Supplied:
                 if len(diff):
                     stat["sum_abs_delta"]+=float(diff.sum())
                     stat["max_abs_delta"]=max(stat["max_abs_delta"] or 0.,float(diff.max()))
-                valid=positions[different]>0
-                prev=computed[cols[j]].iloc[positions[different][valid]-1].to_numpy(dtype=float)
+                valid=previous_valid[positions[different]]
+                prev=previous[cols[j]].iloc[positions[different][valid]].to_numpy(dtype=float)
                 other=theirs[valid]
                 pair=np.isfinite(prev)&np.isfinite(other)
                 stat["comparable_previous_native_close"]+=int(pair.sum())
