@@ -1,5 +1,6 @@
 """Loopback-only integration for GitHub release range recovery and cached byte integrity."""
 from contextlib import contextmanager
+import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import tarfile
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -104,5 +106,39 @@ def main():
         srv.shutdown();srv.server_close();thread.join()
 
 
+def real_headers():
+    # These are 2020 immutable release tar headers. No parquet payload or rate is read.
+    url="https://github.com/777gordey/rassvet-brain/releases/download/night2-prices-r2/SOLUSDT_2020.tar"
+    a,b=1600041600000,1609459199999
+    with tempfile.TemporaryDirectory() as work,patch.dict(os.environ,{"GITHUB_ACTIONS":"false"}):
+        cache=RangeCache(work,64*1024)
+        total=offset=0
+        read=[]
+        for _ in range(3):
+            hdr=cache.fetch(url,offset,offset+511,a,b)
+            # TarInfo validates the stored header checksum. Independently request exactly
+            # the same header; even a server ignoring Range cannot download a whole file.
+            with requests.get(url,headers={"Range":f"bytes={offset}-{offset+511}","Accept-Encoding":"identity"},
+                              stream=True,timeout=(12,30)) as response:
+                assert response.status_code==206
+                assert response.headers["Content-Range"].startswith(f"bytes {offset}-{offset+511}/")
+                assert response.raw.read(513)==hdr
+            total+=1024
+            info=tarfile.TarInfo.frombuf(hdr,"utf-8","strict")
+            read.append((offset,info.name,hashlib.sha256(hdr).hexdigest()))
+            if info.isfile():
+                assert info.name in {"bars.parquet","funding.parquet","archives.csv","days.csv","pack.json"}
+                break
+            offset+=512+(info.size+511)//512*512
+        else:
+            raise AssertionError("bounded historical tar header not located")
+        print(f"PASS SOLUSDT 2020 two independent byte paths; verified {read}; payload bytes transferred {total}; price/funding parquet payload bytes 0.")
+
+
 if __name__=="__main__":
-    main()
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--real-headers",action="store_true")
+    if parser.parse_args().real_headers:
+        real_headers()
+    else:
+        main()
