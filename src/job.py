@@ -55,6 +55,9 @@ def main():
                 except Exception as e:
                     rows.append(dict(coin=sym,year=year,attempt=i+1,error=str(e)[:800],status="FAILED_ATTEMPT" if i<4 else "FAILED"))
                     if i<4:time.sleep(2**i)
+    elif a.stage=="quality":
+        from quality import quality
+        rows=quality(plan["groups"][a.job],plan,a.tag,a.job,upload)
     elif a.stage=="preflight":
         import pyarrow.parquet as pq
         from ranges import RangeCache
