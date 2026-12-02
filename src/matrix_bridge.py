@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import gc
+import os
 from pathlib import Path
 import shutil
 import numpy as np
@@ -148,6 +149,10 @@ def _native_parts(market,minute,seconds,coin,year,version,a,b,ctx,supplied,bundl
         spill_bytes=min(2_000_000_000,int(shutil.disk_usage(market.work).free*.32)) if audited(market.pkg.features) else 80_000_000
         chunk=max(1,spill_bytes//(4*ncols))
         output_chunk=max(1,80_000_000//(4*ncols))
+        if os.environ.get("BRAIN_MATRIX_RETRY_BATCH")=="1":
+            # The entire same native kernel and same selected rows are retained.
+            # Only physical Parquet output partitions become smaller on retry.
+            output_chunk=max(1,output_chunk//4)
         # STUDY v2 runs its fine-clock feature kernel separately on each verified
         # DATA day. Replicate those resets for supplied features; BRAIN's own
         # fine-clock branch preserves contiguous history across verified days.
