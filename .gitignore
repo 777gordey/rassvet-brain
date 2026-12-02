@@ -1,0 +1,16 @@
+*
+!.gitignore
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml
+!src/
+!src/*.py
+!PREREG.md
+!PREREG.sha256
+!SIM_CONVENTION.md
+!FEATURE_REGISTRY_BRAIN.csv
+!IDEAS_TESTED.md
+!requirements.txt
+!public/
+!public/*.json
+
