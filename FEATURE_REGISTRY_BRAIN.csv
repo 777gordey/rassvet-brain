@@ -1,1 +1,4 @@
 record_id,version,fold,role,family,parameters,metric,value,verdict,reason
+instrument|oracle,instrument,,synthetic,execution,oracle,net_bp_per_trade,23.998402159894532,KEEP,Synthetic signal on 1600 planted trades; instrument check only; not a market candidate
+instrument|random,instrument,,synthetic,execution,random,net_bp_per_trade,-17.301691056109238,KEEP,Independent synthetic direction on 1600 trades; instrument check only; not a market candidate
+instrument|recalculate,instrument,,synthetic,execution,recalculate,max_abs_error_bp,1.8616219676914625e-12,KEEP,Independent Decimal recalculation on 50 trades; instrument check only; not a market candidate
