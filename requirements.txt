@@ -6,3 +6,5 @@ scikit-learn
 lightgbm
 requests
 matplotlib
+duckdb
+zstandard

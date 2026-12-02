@@ -55,6 +55,12 @@ def main():
                 except Exception as e:
                     rows.append(dict(coin=sym,year=year,attempt=i+1,error=str(e)[:800],status="FAILED_ATTEMPT" if i<4 else "FAILED"))
                     if i<4:time.sleep(2**i)
+    elif a.stage=="metadata":
+        from tick_probe import tick_probe
+        for sym in plan["groups"][a.job]:
+            ref=min((p for p in plan["prices"] if p["coin"]==sym),key=lambda p:p["start_ms"])
+            try:rows.append(tick_probe(sym,ref))
+            except Exception as exc:rows.append({"coin":sym,"status":"FAILED","error":str(exc)[:700]})
     else:
         from runner import run_units
         rows=run_units(a.stage,a.job,plan,a.tag)
