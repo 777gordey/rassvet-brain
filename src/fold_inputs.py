@@ -255,6 +255,27 @@ class TableStore:
                     physical_frame=batch.to_pandas()
                     if physical_frame.empty:
                         continue
+                    # Check the whole physical batch before narrowing the rows.
+                    # A sparse screening lookup may need only one event and may
+                    # request thousands of unavailable native columns.
+                    values=pd.to_numeric(physical_frame[amap[clock]],errors="raise").to_numpy(np.int64)
+                    values=np.where(values>100_000_000_000_000,values//1000,values)
+                    guard(values.min(),values.max())
+                    if values.min()<first_part or values.max()>last_part:
+                        raise ValueError(f"row outside sealed {kind} partition")
+                    if kind!="events" and ((np.diff(values)<=0).any() or (prev is not None and values[0]<=prev)):
+                        raise ValueError(f"non-monotone {kind} clock in {coin}")
+                    prev=int(values[-1])
+                    if "coin" in cols and amap["coin"] in p_names and (physical_frame[amap["coin"]]!=coin).any():
+                        raise ValueError("symbol suffix disagrees with parquet rows")
+                    mask=(values>=first)&(values<last)
+                    if times is not None:
+                        mask &= np.isin(values,times)
+                    if not mask.any():
+                        continue
+                    if not mask.all():
+                        physical_frame=physical_frame.loc[mask]
+                        values=values[mask]
                     out={}
                     for c in cols:
                         if c=="coin" and amap[c] not in p_names:
@@ -272,27 +293,19 @@ class TableStore:
                         else:
                             out[c]=constants.get(c,np.nan)
                     f=pd.DataFrame(out,index=range(len(physical_frame)))
-                    values=pd.to_numeric(f[clock],errors="raise").to_numpy(np.int64)
-                    values=np.where(values>100_000_000_000_000,values//1000,values)
-                    guard(values.min(),values.max())
-                    if values.min()<first_part or values.max()>last_part:
-                        raise ValueError(f"row outside sealed {kind} partition")
-                    if kind!="events" and ((np.diff(values)<=0).any() or (prev is not None and values[0]<=prev)):
-                        raise ValueError(f"non-monotone {kind} clock in {coin}")
-                    prev=int(values[-1])
                     f[clock]=values
-                    if "coin" in f and (f.coin!=coin).any():
-                        raise ValueError("symbol suffix disagrees with parquet rows")
-                    f=f.loc[(values>=first)&(values<last)]
-                    if times is not None and not f.empty:
-                        f=f[f[clock].isin(times)]
                     if not f.empty:
                         f.attrs["stored_columns"]={c for c in cols if amap[c] in p_names or c in constants}
                         yield f
 
     def records(self,kind,coin,first,last,columns,required):
-        for frame in self.read(kind,coin,first,last,columns,required=required):
-            yield from frame.to_dict("records")
+        # A chronological merge parks one iterator per coin and native clock.
+        # Keep a compact array batch behind each cursor and materialize only the
+        # current record. Eager dict lists multiply across all parked cursors.
+        for frame in self.read(kind,coin,first,last,columns,required=required,batch_size=1024):
+            names=tuple(frame.columns)
+            for row in frame.itertuples(index=False,name=None):
+                yield dict(zip(names,row))
 
 
 class EventSource:
