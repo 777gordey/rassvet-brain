@@ -416,5 +416,5 @@ def fit_regime_folds(source,feature_cols,roles,quarter,seed=BASE_SEED,primary=15
     meta=dict(lo[2],regime_split=True,fit_regime_boundary=boundary,selected=model.cols,
               regimes={"low":lo[2],"high":hi[2]},feature_rank=[
                   (c,max([score for f in (lo[2],hi[2]) for name,score in f["feature_rank"] if name==c]))
-                  for c in set(dict(lo[2]["feature_rank"]))|set(dict(hi[2]["feature_rank"]))])
+                  for c in sorted(set(dict(lo[2]["feature_rank"]))|set(dict(hi[2]["feature_rank"])))])
     return model,shuffled,meta

@@ -90,7 +90,8 @@ def recalculation_population():
         if p.trades:
             result=p.trades[0]
             assert abs((p.wallet-10000)-result["pnl_cash"])<1e-8
-            universe.append(dict(signal=asdict(s),bars=[asdict(b) for b in path],funding=funding,
+            snapshot={k:v for k,v in asdict(s).items() if k not in ("expected_value_bp","feature_evidence") or v is not None}
+            universe.append(dict(signal=snapshot,bars=[asdict(b) for b in path],funding=funding,
                                  exit_prob=probs,ledger=result))
     return universe
 

@@ -154,7 +154,9 @@ class Market:
 
     def minute_history(self,c,cutoff):
         """Only fully closed minutes at or before cutoff, starting at observed listing."""
-        guard(0,cutoff)
+        if cutoff>SEAL+1:
+            raise ValueError("Unsealed feature cutoff")
+        guard(0,min(cutoff,SEAL))
         b=max(0,cutoff-MIN+1)
         f=self.raw(c,0,b,cols=RAW)
         if f.empty:
@@ -172,7 +174,7 @@ class Market:
         required={"open","high","low","close","volume"}
         if not required.issubset(f):
             raise ValueError("STUDY input lacks OHLCV")
-        funding=self.raw(c,0,cutoff+1,"funding",["rate","mark"])
+        funding=self.raw(c,0,min(cutoff+1,SEAL+1),"funding",["rate","mark"])
         f["funding_missing"]=np.uint8(1)
         f["funding_rate"]=0.
         if len(funding):

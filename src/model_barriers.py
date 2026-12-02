@@ -1,6 +1,7 @@
 """Bounded vector range and first-cross queries for closed-window barrier labels."""
 import numpy as np
 import pandas as pd
+from sealed import guard
 
 
 class Blocks:
@@ -53,6 +54,8 @@ def build(events,bars,funding,horizon,tick,horizons,targets):
         return pd.concat([out,pd.DataFrame(vals,index=out.index)],axis=1)
     ts=bars.ts_ms.to_numpy(np.int64)
     end=ts+bars.span_ms.to_numpy(np.int64)
+    guard(ts.min(),end.max()-1)
+    guard(events.decision_ms.min(),events.decision_ms.max())
     prices=bars[["open","high","low","close"]].to_numpy(dtype=float)
     o,hi,lo,close=prices.T
     if (np.diff(ts)<=0).any() or (end<=ts).any() or (end[:-1]>ts[1:]).any():
@@ -65,6 +68,7 @@ def build(events,bars,funding,horizon,tick,horizons,targets):
         if f.ts_ms.duplicated().any() or not np.isfinite(f[["rate","mark"]]).all().all():
             raise ValueError("invalid funding input")
         ft,fp=f.ts_ms.to_numpy(np.int64),np.r_[0.,(f.rate*f.mark).cumsum()]
+        guard(ft[0],ft[-1])
     d=events.decision_ms.to_numpy(np.int64)
     atr=events.atr_bp.to_numpy(float)
     starts=np.searchsorted(ts,d)
@@ -85,7 +89,10 @@ def build(events,bars,funding,horizon,tick,horizons,targets):
         p=o[first]
         when=d[idx]
         widths=np.maximum(16.,atr[idx])*.0001
-        vals["label_end_ms"][idx]=end[last[:,-1]]
+        longstop=last[:,-1]
+        next_long=np.minimum(longstop+1,len(ts)-1)
+        next_known=(longstop+1<len(ts))&(ts[next_long]==end[longstop])
+        vals["label_end_ms"][idx]=np.where(next_known,end[longstop],end[longstop]-1)
         vals["exit_long_y"][idx]=close[last[:,0]]<p
         vals["exit_short_y"][idx]=close[last[:,0]]>p
         for col,h in enumerate(horizons):

@@ -69,7 +69,7 @@ def _norm(t):
 
 @contextmanager
 def local(part):
-    gate=guard(part["start_ms"],part["end_ms"])
+    guard(part["start_ms"],part["end_ms"])
     p=Path(part["path"])
     with p.open("rb") as f:
         yield f
@@ -141,7 +141,8 @@ class TableStore:
                     if st is not None and st.has_min_max:
                         a,b=_norm(st.min),_norm(st.max)
                         if self.check_stats:
-                            guard(a,b)
+                            duration=MIN if kind=="bars" else 1000 if kind=="seconds" else 1
+                            guard(a,b+duration-1)
                             if a<first_part or b>last_part:
                                 raise ValueError(f"{coin} {kind} row-group outside its declared period")
                         if b<first or a>=last:

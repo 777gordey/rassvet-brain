@@ -4,10 +4,31 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from sealed import guard
 from study_bridge_market import year_bounds,ms
+
+
+def _arrow_clock(field,tag,row):
+    if pa.types.is_timestamp(field):
+        return field.unit
+    unit=row.get("timestamp_unit","ms" if tag=="decision_ms" else None)
+    if pa.types.is_integer(field) and unit in {"s","ms","us","ns"}:
+        return unit
+    raise ValueError(f"Undeclared STUDY timestamp encoding {tag}/{field}")
+
+
+def _as_ms(value,unit):
+    """Arrow footer min/max may be Python datetime, pd.Timestamp, or physical integer."""
+    if isinstance(value,pa.Scalar):
+        value=value.as_py()
+    if isinstance(value,(int,np.integer)):
+        if unit=="s":
+            return int(value)*1000
+        return int(value)//{"ms":1,"us":1000,"ns":1_000_000}[unit]
+    return pd.Timestamp(value).value//1_000_000
 
 
 class Supplied:
@@ -51,14 +72,13 @@ class Supplied:
             tag=next((k for k in ("timestamp","decision_ms","__index_level_0__") if k in names),None)
             if tag is None:
                 raise ValueError("Supplied table lacks bar availability timestamp")
+            unit=_arrow_clock(pf.schema_arrow.field(tag).type,tag,row)
             pos=pf.schema.names.index(tag)
             groups=[]
-            def stamp(x):
-                return int(x) if isinstance(x,(int,np.integer)) else pd.Timestamp(x).as_unit("ms").value
             for i in range(pf.num_row_groups):
                 st=pf.metadata.row_group(i).column(pos).statistics
                 if st and st.has_min_max:
-                    a,b=stamp(st.min),stamp(st.max)
+                    a,b=_as_ms(st.min,unit),_as_ms(st.max,unit)
                     guard(a,b)
                     if b<lo or a>=hi:
                         continue
@@ -70,7 +90,7 @@ class Supplied:
             guard(lo,hi-1)
             f=pf.read_row_groups(groups,columns=[tag,*wanted]).to_pandas(ignore_metadata=True)
             ix=f.pop(tag)
-            f.index=pd.DatetimeIndex(pd.to_datetime(ix,utc=True,unit="ms" if pd.api.types.is_integer_dtype(ix) else None))
+            f.index=pd.DatetimeIndex(pd.to_datetime(ix,utc=True,unit=unit if pd.api.types.is_integer_dtype(ix) else None))
             if len(f):
                 t=ms(f.index)
                 guard(t.min(),t.max())

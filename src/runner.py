@@ -59,6 +59,7 @@ def run_units(stage,job,plan,tag):
             result.append(dict(status="DEADLINE",unit=unit));continue
         for attempt in range(5):
             try:
+                os.environ["BRAIN_IO_MODE"]="stream" if attempt<2 else "whole_asset_cache"
                 with tempfile.TemporaryDirectory() as tmp:
                     work=Path(tmp)
                     if stage=="matrices":
@@ -67,12 +68,19 @@ def run_units(stage,job,plan,tag):
                     elif stage=="folds":
                         rows=fold(unit,plan,tag,work)
                     else:raise ValueError("unsupported stage")
+                    if stage in ("matrices","folds"):
+                        name=f"unit_{stage}_{job}_{unit.get('coin',unit.get('quarter','unit'))}_{unit.get('year','fold')}.json.gz"
+                        receipt=work/name
+                        receipt.write_bytes(gzip.compress(json.dumps(rows,allow_nan=False,separators=(",",":")).encode(),mtime=0))
+                        upload(tag,receipt)
                     result.extend(rows)
                     break
             except Exception as exc:
                 import traceback
                 traceback.print_exc(limit=10)
-                result.append(dict(status="FAILED" if attempt==4 else "FAILED_ATTEMPT",attempt=attempt+1,unit=unit,error=str(exc)[:800]))
+                terminal=attempt==4 or isinstance(exc,(ValueError,TypeError,KeyError,ImportError))
+                result.append(dict(status="FAILED" if terminal else "FAILED_ATTEMPT",attempt=attempt+1,unit=unit,error=str(exc)[:800]))
+                if terminal:break
                 if attempt<4:time.sleep(2**attempt)
     return result
 def fold(unit,plan,tag,work):
@@ -85,7 +93,7 @@ def fold(unit,plan,tag,work):
     bundle,features,extras=make_inputs(plan,quarter,work)
     out=work/"quarter"
     kwargs=dict(sim_commit=os.environ["GITHUB_SHA"],version=version,seed=20261202,
-                primary=int(plan.get("horizon",15)),forced_variant=None if plan.get("unlock_exits") else 1,
+                audit_n=int(unit.get("audit_n",50)),primary=int(plan.get("horizon",15)),forced_variant=None if plan.get("unlock_exits") else 1,
                 has_pullback=bool(extras.get("has_pullback")),horizon_selection=bool(extras.get("horizon_selection")),regime_split=bool(plan.get("regime_split")))
     try:
         bundle.run(quarter,out,**kwargs)

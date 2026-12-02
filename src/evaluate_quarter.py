@@ -27,12 +27,12 @@ EXIT_LEG=pa.struct([(x,I64 if x=="ts_ms" else STR if x in ("kind","reason") else
 FUND_LEG=pa.struct([(x,I64 if x=="ts_ms" else F64) for x in ("ts_ms","rate","mark","qty","cash")])
 TRADE_SCHEMA=pa.schema([
     *[(c,STR) for c in ("coin","trade_id","side","entry_ts_utc","exit_ts_utc","decision_ts_utc",
-        "exit_reason","order_type_entry","order_type_exit","fill_rule_version","sim_commit","regime","role","branch","quarter","version")],
+        "exit_reason","order_type_entry","order_type_exit","fill_rule_version","sim_commit","regime","role","branch","quarter","version","feature_evidence")],
     *[(c,I64) for c in ("entry_ms","exit_ms","decision_ms","exit_variant")],
     *[(c,F64) for c in ("entry_price","exit_price","size","leverage","fees_bp","funding_bp","slippage_bp","net_bp",
         "limit_price","stop_price","tp_price","prob_entry","pred_p10","pred_p50","pred_p90","entry_price_raw",
         "exit_price_raw","entry_fee_cash","fee_cash","funding_cash","pnl_cash","margin","liquidated_margin",
-        "maker_notional","turnover_notional")],
+        "maker_notional","turnover_notional","expected_value_bp")],
     *[(c,BOOL) for c in ("liquidated","mark_observed","mark_path_unresolved","funding_order_unresolved")],
     ("exit_legs",pa.list_(EXIT_LEG)),("funding_legs",pa.list_(FUND_LEG)),
 ])
@@ -273,11 +273,31 @@ def evaluate_quarter(events,feature_cols,bars_for,quarter,roles,output_dir,*,tic
             doc["coverage"]={c:dict(role=r,n_oos_events=int(obs.coins[c]),n_price_bars=int(market["bar_counts"].get(c,0))) for c,r in roles.items()}
             if hasattr(bars_for,"last_diagnostics"):
                 doc["input_diagnostics"]={c:dict(v) for c,v in bars_for.last_diagnostics.items()}
+            problems=[]
+            for c,v in doc["coverage"].items():
+                if v["n_oos_events"] and not v["n_price_bars"]:
+                    problems.append(dict(coin=c,issue="event matrix has no execution clock",count=v["n_oos_events"]))
+                diagnostics=doc.get("input_diagnostics",{}).get(c,{})
+                for field in ("funding_missing_mark","funding_without_trade_bar"):
+                    if diagnostics.get(field):
+                        problems.append(dict(coin=c,issue=field,count=diagnostics[field]))
+            for item in doc["branches"]:
+                for field in ("missing_exit_prob","missing_pullback_state","rows_after_last_clock"):
+                    if item["counts"].get(field):
+                        problems.append(dict(role=item["role"],branch=item["branch"],issue=field,count=item["counts"][field]))
+            doc["severe_coverage_mismatch"]=bool(problems)
+            doc["coverage_issues"]=problems
             doc["btc_benchmark"]=market["btc_benchmark"]
             doc["config"]=dict(variant=v,settings=settings,entry_kind="lgb",monitor_thresholds=threshold,monitor_pause_hours=hours,
                                tune_start_ms=t0,tune_end_ms=t1,calibrated_probability_thresholds={str(k):x for k,x in fold.thresholds.items()},
-                               exit_thresholds=fold.exit_thresholds,regime_boundary_atr_bp=fold.regime_boundary)
-            doc["truncation"]=obs.truncate_check(truncate_features,feature_cols,events)
+                               exit_thresholds=fold.exit_thresholds,regime_boundary_atr_bp=fold.regime_boundary,
+                               monitor_initialization="fresh per fold; becomes actionable after 200 OOS closed trades")
+            audit_cols=list(dict.fromkeys([*fold.cols,"atr_bp",*(["pullback_state"] if has_pullback else [])]))
+            try:
+                doc["truncation"]=obs.truncate_check(truncate_features,audit_cols,events)
+            except Exception as exc:
+                doc["truncation"]=dict(status="UNTESTED",requested=audit_n,checked=0,mismatches=None,
+                    features=audit_cols,reason=f"{type(exc).__name__}: {exc}"[:700])
             doc["lag"]=dict(reason=obs.lag_reason,missing_closed_clock_rows=obs.missing_lag_rows)
             doc["pullback_available"]=has_pullback
             doc["calibration_scored_events"]=obs.eligible

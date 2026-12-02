@@ -2,6 +2,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from itertools import islice
+import json
 
 import numpy as np
 import pandas as pd
@@ -118,12 +119,18 @@ def signal(row,p,fold,seed,version):
     stop,target = max(16.,q(other,50)),max(16.,q(direct,50))
     if not (0 < stop < 10000 and 0 < target < 10000):
         return None
+    observation={}
+    for n,c in enumerate(fold.cols[:3]):
+        value=row.get(prefix+f"observed_{n}")
+        observation[c]=float(value) if value is not None and np.isfinite(value) else None
     return Signal(f"{version}:{coin}:{when}:{side}",coin,when,side,prob,stop,target,
           int((setting if p.variant==7 else h)*60_000),p.variant,
           margin_fraction=float(.01+.49*conf),leverage=float(2+48*conf),
           pred_p10=q(direct,10),pred_p50=q(direct,50),pred_p90=q(direct,90),atr_bp=atr,
           atr_mult=setting if p.variant==3 else None,giveback_f=setting if p.variant==4 else None,
-          q=setting if p.variant==5 else None,exit_threshold=float(row[prefix+"exit_"+name+"_threshold"]),regime=regime)
+          q=setting if p.variant==5 else None,exit_threshold=float(row[prefix+"exit_"+name+"_threshold"]),regime=regime,
+          expected_value_bp=float(row[prefix+kind+"_"+name+"_ev"]),
+          feature_evidence=json.dumps(observation,separators=(",",":"),allow_nan=False))
 
 
 def account_list(policies,roles,ticks,seed,commit,keep_equity):

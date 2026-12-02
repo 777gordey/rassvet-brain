@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 import gc
 from pathlib import Path
+import shutil
 import numpy as np
 import pandas as pd
 
@@ -16,6 +17,7 @@ from sealed import guard,SEAL
 from study_bridge_market import Market,MIN,DAY,TFS,FINE,year_bounds,ms,as_time,atr,state_series
 from study_bridge_pack import Bundles
 from study_bridge_supplied import Supplied
+from study_bridge_projection import audited,needs_context,projected,spooled
 
 
 FOUR_HOURS=240*MIN
@@ -59,7 +61,7 @@ class Seconds:
             if lo>=hi:
                 continue
             # Include the observed close immediately preceding a verified day.
-            m=minute.loc[as_time(max(0,lo-MIN)):as_time(min(hi,SEAL))]
+            m=minute.loc[as_time(max(0,lo-MIN)):as_time(hi)]
             for block in market.seconds_days(coin,year,m):
                 if block.empty:
                     continue
@@ -139,21 +141,23 @@ def _native_parts(market,minute,seconds,coin,year,version,a,b,ctx,supplied,bundl
         # sample_index thins only OUTPUT. Every indicator still sees continuous
         # historical bars since listing, including the previous calendar year.
         ncols=max(1,len(market.pkg.features.feature_metadata(tf)))
-        chunk=max(1,80_000_000//(4*ncols))
+        spill_bytes=min(2_000_000_000,int(shutil.disk_usage(market.work).free*.32)) if audited(market.pkg.features) else 80_000_000
+        chunk=max(1,spill_bytes//(4*ncols))
+        output_chunk=max(1,80_000_000//(4*ncols))
         for i in range(0,len(index),chunk):
             wanted=index[i:i+chunk]
             hi=int(ms(wanted)[-1])
-            raw=market.pkg.features.feature_frame(base.loc[:wanted[-1]],tf,
-                          context=_context(market.pkg,ctx,tf,hi),sample_index=wanted)
-            if raw.columns.has_duplicates or not all(k.startswith(f"F_{tf}__") for k in raw):
-                raise ValueError("Nonfeature or duplicate column emitted by pinned feature package")
-            if supplied is not None:
-                raw=supplied.overlay(raw,tf)
-            features=raw.columns.tolist()
-            raw=raw.copy(deep=False)
-            raw.insert(0,"decision_ms",ms(raw.index))
-            bundles.add(raw.reset_index(drop=True), "native",tf,feature_cols=features)
-            del raw
+            with spooled(market.pkg.features,base.loc[:wanted[-1]],tf,_context(market.pkg,ctx,tf,hi),wanted,market.work) as full:
+                if full.columns.has_duplicates or not all(k.startswith(f"F_{tf}__") for k in full):
+                    raise ValueError("Nonfeature or duplicate column emitted by pinned feature package")
+                features=full.columns.tolist()
+                for j in range(0,len(full),output_chunk):
+                    raw=full.iloc[j:j+output_chunk].copy(deep=supplied is not None)
+                    if supplied is not None:
+                        raw=supplied.overlay(raw,tf)
+                    raw.insert(0,"decision_ms",ms(raw.index))
+                    bundles.add(raw.reset_index(drop=True),"native",tf,feature_cols=features)
+                    del raw
             gc.collect()
         total.append(tf)
     return total
@@ -279,13 +283,14 @@ def _build(unit,plan,tag,workdir,upload,market):
     coin=unit["coin"]; year=int(unit["year"])
     version=unit.get("version",plan.get("matrix_version",plan.get("version","v1")))
     source=unit.get("source",plan.get("source",plan.get("source_mode")))
+    source="brain" if source=="own" else source
     if source not in ("brain","study") or version not in ("v1","v2"):
         raise ValueError(f"Unknown matrix source or clock: {source}/{version}")
     if _role(plan,coin) not in ("training","transfer"):
         raise ValueError("Excluded coin in matrix work")
     tick,grid=_tick(plan,coin)
     a,b=year_bounds(year)
-    budget=min(SEAL,b+FOUR_HOURS+MIN)
+    budget=min(SEAL+1,b+FOUR_HOURS+MIN)
     minute=market.minute_history(coin,budget)
     minute["atr_bp"]=atr(market.pkg,minute)
     ctx=market.context(coin,year,b-1)
@@ -380,19 +385,19 @@ def _checker(market,workdir):
                         if _expiry(market.pkg,tf,known)<=when:
                             row.update(dict.fromkeys(cols,np.nan))
                             continue
-                        key=(tf,int(known.as_unit("ms").value))
+                        key=(tf,int(known.value//1_000_000))
                         if key not in memo:
-                            if context is None:
+                            use_context=needs_context(market.pkg.features,cols)
+                            if use_context and context is None:
                                 context=market.context(coin,year,int(t))
-                            f=market.pkg.features.feature_frame(native.loc[:known],tf,context=_context(market.pkg,context,tf,key[1]),
-                                                                sample_index=pd.DatetimeIndex([known]))
-                            memo[key]=f.loc[known,cols].to_dict()
+                            ctx=_context(market.pkg,context,tf,key[1]) if use_context else {}
+                            memo[key]=projected(market.pkg.features,native.loc[:known],tf,ctx,known,cols)
                         row.update(memo[key])
                     last_known=past.index[-1]
                     fresh=when<last_known+pd.Timedelta(minutes=1)
                     for col in simple:
                         if col=="atr_bp":
-                            key=("atr_bp",int(last_known.as_unit("ms").value))
+                            key=("atr_bp",int(last_known.value//1_000_000))
                             if key not in memo:
                                 memo[key]=atr(market.pkg,past).iloc[-1]
                             row[col]=memo[key] if fresh else np.nan

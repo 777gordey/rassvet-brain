@@ -80,7 +80,29 @@ class RangeCache:
             if "offset" in part:offset,size=int(part["offset"]),int(part["size"])
             else:offset,size=self.members(part)[part["member"]]
         else:offset,size=0,int(part["size"]) if part.get("size") else self.size(url,a,b)
+        if os.getenv("BRAIN_IO_MODE")=="whole_asset_cache" and self.size(url,a,b)<min(self.max_disk,900_000_000):
+            from assets import stream
+            original=stream(dict(part,url=url,sha256=part.get("asset_sha256") or part.get("sha256")),self.root/"whole")
+            guard(a,b)
+            with original.open("rb") as f,LocalSlice(f,offset,size,a,b) as obj:yield obj
+            return
         with Slice(self,url,a,b,offset,size) as f:yield f
+class LocalSlice(io.RawIOBase):
+    def __init__(self,f,offset,length,a,b):
+        self.f=f;self.offset=offset;self.length=length;self.a,self.b=guard(a,b);self.pos=0
+    def readable(self):return True
+    def seekable(self):return True
+    def tell(self):return self.pos
+    def seek(self,offset,whence=0):
+        self.pos=(0 if whence==0 else self.pos if whence==1 else self.length)+offset
+        if self.pos<0:raise ValueError("negative seek")
+        return self.pos
+    def read(self,n=-1):
+        guard(self.a,self.b);self.f.seek(self.offset+self.pos)
+        n=self.length-self.pos if n<0 else min(n,self.length-self.pos)
+        buf=self.f.read(max(0,n));self.pos+=len(buf);return buf
+    def readinto(self,b):
+        buf=self.read(len(b));b[:len(buf)]=buf;return len(buf)
 class Slice(io.RawIOBase):
     def __init__(self,cache,url,a,b,offset,length,block=1024**2):
         self.cache=cache;self.url=url;self.a,self.b=guard(a,b)

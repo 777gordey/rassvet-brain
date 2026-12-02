@@ -8,6 +8,7 @@ import pandas as pd
 
 from fold_inputs import FoldInputs
 from models import gather, stable_hash
+from evaluate_scores import Scores
 
 
 def run():
@@ -65,8 +66,19 @@ def run():
     assert stream[-1][2][0][name]==1. and stream[-1][2][0]["lag1_"+name]==1.
     diag=dict(inp.bars.last_diagnostics[c])
     assert diag["intrabar_funding"]==1 and diag["funding_minute_open_proxy"]==1
+    inspector=Scores.__new__(Scores)
+    inspector.first,inspector.last,inspector.audit_n=a,a+20*step,3
+    inspector.audit=e.iloc[:3][["coin","decision_ms"]].assign(sample_hash=[1,2,3])
+    def corrupted(keys,cols):
+        x=e.merge(keys,on=["coin","decision_ms"])[["coin","decision_ms",*cols]].copy()
+        x.loc[x.decision_ms==a+step,"foo"]+=1
+        return x
+    audit=inspector.truncate_check(corrupted,["foo"],inp.events)
+    assert audit["status"]=="FAIL" and audit["mismatches"]==1 and audit["checked"]==3
+    assert [r["status"] for r in audit["rows"]]==["MATCH","MISMATCH","MATCH"]
     res=dict(status="PASS",fixture="synthetic",seekable_member_opens=len(reads),events=len(orig),
-             sample_matches_reference=len(selected),price_clock_steps=len(stream),coverage=diag)
+             sample_matches_reference=len(selected),price_clock_steps=len(stream),coverage=diag,
+             planted_prefix_mismatches=audit["mismatches"])
     Path(__file__).with_name("model_input_integration.json").write_text(json.dumps(res,indent=2),encoding="utf-8")
     print(json.dumps(res))
 

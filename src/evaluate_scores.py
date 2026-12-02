@@ -1,6 +1,7 @@
 """Bounded event projection, held-out diagnostics, and sorted local replay streams."""
 from collections import Counter
 from pathlib import Path
+import time
 
 import duckdb
 import numpy as np
@@ -69,11 +70,13 @@ class Scores:
                 else:
                     sc=pd.DataFrame(index=f.index)
                 need=["regime","atr_bp","lgb_side","logit_side","exit_long_threshold","exit_short_threshold",
-                      *[f"{k}_{s}_p" for k in ("logit","lgb") for s in ("long","short")],
+                      *[f"{k}_{s}_{suffix}" for k in ("logit","lgb") for s in ("long","short") for suffix in ("p","ev")],
                       *[f"{d}_{fold.primary}_p{q}" for d in ("up","down") for q in (10,50,90)]]
                 result=sc.reindex(index=output.index,columns=need)
                 for k in ("lgb_side","logit_side"):
                     result[k]=result[k].fillna(0).astype("int8")
+                for n,col in enumerate(fold.cols[:3]):
+                    result[f"observed_{n}"]=f[col].reindex(output.index)
                 output=pd.concat([output,result.add_prefix(group+"_")],axis=1)
                 if group=="base" and with_labels:
                     self.diagnose(sc,frame,roles,seed,last)
@@ -159,7 +162,28 @@ class Scores:
         if original.duplicated(keys).any() or len(original)!=len(lookup):
             raise ValueError("audit source cannot uniquely retrieve every original feature vector")
         expected=original.set_index(keys)[cols].sort_index()
-        actual=fn(self.audit[keys].copy(),cols)
+        checks=[]
+        failures=[]
+        for coin,group in self.audit[keys].groupby("coin",sort=True):
+            for attempt in range(1,6):
+                try:
+                    if attempt<=2:
+                        chunk=fn(group.copy(),cols)
+                    else:
+                        # Isolate a bad snapshot or member instead of repeating
+                        # the same multi-row read for all five attempts.
+                        pieces=[]
+                        span=max(1,len(group)//2**(attempt-2))
+                        for k in range(0,len(group),span):
+                            pieces.append(fn(group.iloc[k:k+span].copy(),cols))
+                        chunk=pd.concat(pieces,ignore_index=True)
+                    checks.append(chunk)
+                    break
+                except Exception as exc:
+                    failures.append(dict(coin=coin,attempt=attempt,error=f"{type(exc).__name__}: {exc}"[:500]))
+                    if attempt<5:
+                        time.sleep(min(2**(attempt-1),4))
+        actual=pd.concat(checks,ignore_index=True) if checks else pd.DataFrame(columns=[*keys,*cols])
         if actual.duplicated(keys).any():
             return dict(status="FAIL",requested=self.audit_n,checked=0,mismatches=len(actual),reason="duplicate replay keys")
         actual=actual.set_index(keys).sort_index()
@@ -171,6 +195,19 @@ class Scores:
             b=actual.loc[shared,c].astype(a.dtype)
             unequal[c]=~(a.eq(b)|(a.isna()&b.isna()))
         bad=len(absent)+int(unequal.any(axis=1).sum())
-        return dict(status="FAIL" if bad else ("PASS" if len(expected)==self.audit_n else "PARTIAL"),
-                    requested=self.audit_n,checked=len(shared),mismatches=bad,unavailable=len(absent),features_checked=len(cols),
+        different=unequal.any(axis=1)
+        failed_coins={r["coin"] for r in failures if r["attempt"]==5}
+        unavailable_error=sum(coin in failed_coins for coin,_ in absent)
+        # A missing computed event is a mismatch. A tool/asset failure is a
+        # separate incomplete test and cannot supply a clean result.
+        bad-=unavailable_error
+        rows=[]
+        for row in self.audit.sort_values("sample_hash").itertuples(index=False):
+            k=(row.coin,int(row.decision_ms))
+            state="MISMATCH" if k in shared and bool(different.loc[k]) else "MATCH" if k in shared else (
+                "UNTESTED" if row.coin in failed_coins else "MISSING_REPLAY_EVENT")
+            rows.append(dict(coin=row.coin,decision_ms=int(row.decision_ms),hash=str(row.sample_hash),status=state))
+        return dict(status="FAIL" if bad else ("PASS" if len(shared)==self.audit_n else "PARTIAL"),
+                    requested=self.audit_n,checked=len(shared),mismatches=bad,unavailable=len(absent),features_checked=len(cols),features=cols,
+                    rows=rows,failures=failures,
                     by_feature={k:int(v) for k,v in unequal.sum().items() if v})

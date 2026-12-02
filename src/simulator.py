@@ -98,6 +98,8 @@ class Signal:
     exit_threshold: float | None = None
     flip: bool = False
     regime: str = ""
+    expected_value_bp: float | None = None
+    feature_evidence: str | None = None
 
     def validate(self):
         if not self.trade_id or not self.coin or self.side not in (-1, 1):
@@ -317,6 +319,10 @@ class Portfolio:
                  turnover_notional=notion+sum(x["qty"]*x["price"] for x in p.legs))
         if p.funding_order_unresolved:
             r["funding_order_unresolved"]=True
+        if sig.expected_value_bp is not None:
+            r["expected_value_bp"]=sig.expected_value_bp
+        if sig.feature_evidence is not None:
+            r["feature_evidence"]=sig.feature_evidence
         self.trades.append(r)
         self.counts["completed"] += 1
         if self.monitor is not None:

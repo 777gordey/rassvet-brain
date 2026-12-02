@@ -93,20 +93,57 @@ def check_targets():
             assert np.allclose(forward[f"net_{side}_bp_{h}m"],ref[f"net_{side}_bp"],atol=1e-10,equal_nan=True)
 
 
-def run(regime=False,choose_horizon=False):
+def parquet_inputs(frame,clock,roles,ticks,folder,trunc):
+    from fold_inputs import FoldInputs
+    src=Path(folder)/"members"
+    src.mkdir()
+    native_name="F_1m__synthetic__level"
+    parts=[]
+    all_bars=[]
+    start,end=quarter_window("2021Q2")
+    for bars,_,_ in clock(start-120*86_400_000,end):
+        for coin,b in bars.items():
+            all_bars.append(dict(coin=coin,ts_ms=b.ts_ms,open=b.open,high=b.high,low=b.low,close=b.close,
+                mark_open=b.mark_open,mark_high=b.mark_high,mark_low=b.mark_low,mark_close=b.mark_close))
+    bars=pd.DataFrame(all_bars)
+    for coin in roles:
+        rows=frame[frame.coin==coin].copy()
+        dense=rows[["decision_ms","atr_bp","lag1_atr_bp","pullback_state"]]
+        native=rows[["decision_ms","synthetic_state"]].rename(columns={"synthetic_state":native_name})
+        ev=rows.drop(columns=["synthetic_state","lag1_synthetic_state"])
+        for kind,data in (("bars",bars[bars.coin==coin]),("dense",dense),("native",native),("events",ev)):
+            path=src/(coin+"_"+kind+".parquet")
+            data.to_parquet(path,row_group_size=256,index=False)
+            t=data.ts_ms if kind=="bars" else data.decision_ms
+            p=dict(kind=kind,coin=coin,start_ms=int(t.min()),end_ms=int(t.max()),path=str(path))
+            if kind=="native":
+                p.update(timeframe="1m",first_close_ms=p["start_ms"])
+            parts.append(p)
+    def prefix(keys,cols):
+        original=["synthetic_state" if c==native_name else c for c in cols]
+        return trunc(keys,original).rename(columns={"synthetic_state":native_name})
+    return FoldInputs(parts,[native_name,"atr_bp"],ticks=ticks,roles=roles,truncate=prefix)
+
+
+def run(regime=False,choose_horizon=False,parquet=False):
     warnings.filterwarnings("ignore",message="X does not have valid feature names")
     check_targets()
     frame,clock,roles,trunc=fixtures()
     ticks={c:.01 for c in roles}
     with tempfile.TemporaryDirectory(prefix="model_fixture_",dir=Path(__file__).parent) as tmp:
-        result=evaluate_quarter(frame,["synthetic_state","atr_bp"],clock,"2021Q2",roles,tmp,
-                                ticks=ticks,sim_commit="SYNTHETIC",truncate_features=trunc,has_pullback=True,
-                                regime_split=regime,horizon_selection=choose_horizon)
+        opts=dict(sim_commit="SYNTHETIC",has_pullback=True,regime_split=regime,horizon_selection=choose_horizon)
+        if parquet:
+            inp=parquet_inputs(frame,clock,roles,ticks,tmp,trunc)
+            result=inp.run("2021Q2",tmp,**opts)
+        else:
+            result=evaluate_quarter(frame,["synthetic_state","atr_bp"],clock,"2021Q2",roles,tmp,
+                                    ticks=ticks,truncate_features=trunc,**opts)
         assert result["status"]=="COMPLETE" and result["truncation"]["mismatches"]==0,result
         path=Path(tmp)
         assert all((path/name).is_file() for name in ("pc_stats.json","pc_sample.parquet"))
         trades=pd.read_parquet(path/"trades.parquet")
         selected=trades[(trades.role=="training")&(trades.branch=="selected")].reset_index(drop=True)
+        assert np.isfinite(selected.expected_value_bp).all() and all(json.loads(e) for e in selected.feature_evidence)
         assert len(selected)>0 and trades[trades.role=="transfer"].coin.eq("SIMXUSDT").all()
         assert selected.coin.isin(["SIM1USDT","SIM2USDT"]).all()
         assert selected.exit_ms.min()>=result["oos_start_ms"] and selected.exit_ms.max()<result["oos_end_ms"]
@@ -125,7 +162,7 @@ def run(regime=False,choose_horizon=False):
         if choose_horizon:
             assert result["horizon_selection"]["winner_m"]==60
             report["horizon_winner_m"]=60
-        dest=Path(__file__).with_name("model_synthetic_regime.json" if regime else "model_synthetic_horizon.json" if choose_horizon else "model_synthetic_integration.json")
+        dest=Path(__file__).with_name("model_synthetic_parquet.json" if parquet else "model_synthetic_regime.json" if regime else "model_synthetic_horizon.json" if choose_horizon else "model_synthetic_integration.json")
         dest.write_text(json.dumps(report,indent=2),encoding="utf-8")
         print(json.dumps(report))
 
@@ -134,5 +171,6 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--regime",action="store_true")
     parser.add_argument("--horizon",action="store_true")
+    parser.add_argument("--parquet",action="store_true")
     args=parser.parse_args()
-    run(args.regime,args.horizon)
+    run(args.regime,args.horizon,args.parquet)
