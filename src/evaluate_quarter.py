@@ -5,6 +5,7 @@ Only a COMPLETE manifest makes that quarter eligible for aggregation.
 """
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -67,10 +68,29 @@ class Ledger:
         self.dest,self.q,self.v=dest,quarter,version
         self.trades=pq.ParquetWriter(dest/"trades.parquet.tmp",TRADE_SCHEMA,compression="zstd")
         self.equity=pq.ParquetWriter(dest/"equity.parquet.tmp",EQUITY_SCHEMA,compression="zstd")
+        self.totals={}
 
     def flush(self,a):
         meta={"role":a.role,"quarter":self.q,"branch":a.policy.name}
         if a.sim.trades:
+            items=a.sim.trades
+            k=(a.role,a.policy.name)
+            sums=self.totals.setdefault(k,dict(trades=0,wins=0,losses=0,flat=0,sum_net_bp=0.,
+                sum_fees_bp=0.,sum_funding_bp=0.,sum_slippage_bp=0.,sum_win_bp=0.,sum_loss_bp=0.,
+                fees_quote=0.,funding_quote=0.,net_quote=0.))
+            returns=[t["net_bp"] for t in items]
+            gains=[x for x in returns if x>0]
+            losses=[x for x in returns if x<0]
+            sums["trades"]+=len(items)
+            sums["wins"]+=len(gains)
+            sums["losses"]+=len(losses)
+            sums["flat"]+=len(items)-len(gains)-len(losses)
+            for dest,source in (("sum_net_bp","net_bp"),("sum_fees_bp","fees_bp"),("sum_funding_bp","funding_bp"),
+                                 ("sum_slippage_bp","slippage_bp"),("fees_quote","fee_cash"),
+                                 ("funding_quote","funding_cash"),("net_quote","pnl_cash")):
+                sums[dest]+=math.fsum(t[source] for t in items)
+            sums["sum_win_bp"]+=math.fsum(gains)
+            sums["sum_loss_bp"]+=math.fsum(losses)
             for t in a.sim.trades:
                 t.update(meta,version=self.v)
             self.trades.write_table(pa.Table.from_pylist(a.sim.trades,schema=TRADE_SCHEMA))
@@ -86,6 +106,22 @@ class Ledger:
         if success:
             for f in ("trades","equity"):
                 os.replace(self.dest/(f+".parquet.tmp"),self.dest/(f+".parquet"))
+
+    def diagnostic(self,accounts):
+        branches=[]
+        for a in accounts:
+            empty=dict(trades=0,wins=0,losses=0,flat=0,sum_net_bp=0.,sum_fees_bp=0.,sum_funding_bp=0.,
+                       sum_slippage_bp=0.,sum_win_bp=0.,sum_loss_bp=0.,fees_quote=0.,funding_quote=0.,net_quote=0.)
+            x=self.totals.get((a.role,a.policy.name),empty)
+            if x["trades"]!=a.sim.counts["completed"]:
+                raise ValueError("provisional closed-trade count differs from finalized ledger")
+            n=x["trades"]
+            branches.append(dict(role=a.role,branch=a.policy.name,**x,
+                mean_net_bp=x["sum_net_bp"]/n if n else None,
+                avg_win_bp=x["sum_win_bp"]/x["wins"] if x["wins"] else None,
+                avg_loss_bp=x["sum_loss_bp"]/x["losses"] if x["losses"] else None,
+                drawdown_fraction=float(a.sim.max_drawdown),final_equity=float(a.sim.equity)))
+        return branches
 
 
 class Registry:
@@ -159,7 +195,7 @@ def tune(rows,bars_for,first,last,fold,roles,ticks,seed,version,commit,registry,
 def evaluate_quarter(events,feature_cols,bars_for,quarter,roles,output_dir,*,ticks,sim_commit,
                      version="v1",seed=BASE_SEED,primary=15,forced_variant=1,
                      lag=True,truncate_features=None,has_pullback=False,include_shuffle=True,regime_split=False,audit_n=1000,
-                     horizon_selection=False,horizon_maps=None):
+                     horizon_selection=False,horizon_maps=None,on_provisional=None):
     """Run only after PREREG commit and independent instrument gates on orchestrator.
 
     roles maps symbols to training/transfer/excluded. ticks maps symbols to actual
@@ -199,16 +235,11 @@ def evaluate_quarter(events,feature_cols,bars_for,quarter,roles,output_dir,*,tic
             fold,shuffle,fit=fit_fn(events,feature_cols,roles,quarter,seed,primary,include_shuffle)
         except ValueError as exc:
             missing_past=("no prior training events","empty fit/calibration/tuning after purge and embargo",
-                          "no varying, measurable fit-fold features","both classes required per side across fit/calibration/tuning")
+                          "no prior fit rows after purge and embargo","both classes required per side across fit/calibration/tuning")
             if str(exc) not in missing_past:
                 raise
-            # Do not silently excuse a later fold with bad features.
-            if str(exc)==missing_past[2] and feature_cols:
-                from models import first_training_ms
-                first=first_training_ms(events,[c for c in roles if roles[c]=="training"],start)
-                if start-first>14*86_400_000:
-                    raise
-            doc.update(status="INSUFFICIENT_PAST",reason=str(exc),chronology="expanding fit before quarter start, 70/15/15 with 4h purge and embargo")
+            doc.update(status="INSUFFICIENT_PAST",reason=str(exc),chronology=dict(quarter_start_ms=start,
+                       split="expanding past 70/15/15 with 4h purge and embargo",**getattr(exc,"details",{})))
             atomic_json(mf,doc)
             return doc
         doc["fit"]=fit
@@ -292,6 +323,21 @@ def evaluate_quarter(events,feature_cols,bars_for,quarter,roles,output_dir,*,tic
                                tune_start_ms=t0,tune_end_ms=t1,calibrated_probability_thresholds={str(k):x for k,x in fold.thresholds.items()},
                                exit_thresholds=fold.exit_thresholds,regime_boundary_atr_bp=fold.regime_boundary,
                                monitor_initialization="fresh per fold; becomes actionable after 200 OOS closed trades")
+            if on_provisional is not None:
+                provisional=out/f"PROVISIONAL_ECONOMICS_{version}_{quarter}.json"
+                atomic_json(provisional,dict(record_type="provisional_fold_economics",status="RAW_PREFIX_AUDIT_PENDING",
+                    complete_oos_result=False,discovery_gate_evaluated=False,version=version,quarter=quarter,
+                    oos_start_ms=start,oos_end_ms=end,sim_commit=sim_commit,seed=seed,selected_variant=v,
+                    initial_equity=1.,branches=ledger.diagnostic(results),coverage=doc["coverage"],
+                    coverage_issues=problems,units="bp per executed entry notional; positive fees and funding are debits; quote cash starts from 1.0"))
+                try:
+                    on_provisional(provisional)
+                    doc["provisional_diagnostic"]=dict(file=provisional.name,callback_status="SUCCEEDED")
+                except Exception as exc:
+                    # Durable economic ledgers already exist. Diagnostic transport
+                    # failure must not discard them or suppress the raw-prefix audit.
+                    doc["provisional_diagnostic"]=dict(file=provisional.name,callback_status="FAILED",
+                                                        reason=f"{type(exc).__name__}: {exc}"[:700])
             audit_cols=list(dict.fromkeys([*fold.cols,"atr_bp",*(["pullback_state"] if has_pullback else [])]))
             try:
                 doc["truncation"]=obs.truncate_check(truncate_features,audit_cols,events)

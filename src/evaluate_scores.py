@@ -66,7 +66,8 @@ class Scores:
                 else:
                     f=frame
                 if not f.empty:
-                    sc=fold.score(f,all_horizons=with_labels and group=="base")
+                    sc=fold.score(f,all_horizons=with_labels and group=="base",include_exit_prob=False,
+                                  kinds=("logit","lgb") if group=="base" else ("lgb",))
                 else:
                     sc=pd.DataFrame(index=f.index)
                 need=["regime","atr_bp","lgb_side","logit_side","exit_long_threshold","exit_short_threshold",
@@ -77,6 +78,13 @@ class Scores:
                     result[k]=result[k].fillna(0).astype("int8")
                 for n,col in enumerate(fold.cols[:3]):
                     result[f"observed_{n}"]=f[col].reindex(output.index)
+                # WAIT must retain its event timestamp for the re-entry clock.
+                # The execution engine never consumes its unused order payload.
+                inactive=(result.lgb_side==0)&(result.logit_side==0)
+                payload=[c for c in result.columns if c not in ("lgb_side","logit_side")]
+                if inactive.any():
+                    for col in payload:
+                        result[col]=result[col].where(~inactive)
                 output=pd.concat([output,result.add_prefix(group+"_")],axis=1)
                 if group=="base" and with_labels:
                     self.diagnose(sc,frame,roles,seed,last)

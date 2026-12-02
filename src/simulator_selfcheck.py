@@ -110,6 +110,11 @@ class Mechanics(unittest.TestCase):
         self.assertAlmostEqual(t["exit_price"],105*1.0002)
         self.assertAlmostEqual(t["fee_cash"],t["size"]*TAKER*(t["entry_price"]+t["exit_price"]))
         self.assertAlmostEqual(t["pnl_cash"],t["size"]*(t["entry_price"]-t["exit_price"])-t["fee_cash"])
+        g=run(sig(target_bp=15000),[bar(0,100,260,100,250)])
+        self.assertEqual(g.trades[0]["exit_reason"],"TP")
+        sig(side=-1,stop_bp=15000).validate()
+        with self.assertRaises(ValueError):
+            sig(side=-1,target_bp=15000).validate()
 
     def test_limit_one_tick_and_haircut(self):
         s=sig(order_type="limit",limit_price=100,expire_ms=ORIGIN+MINUTE)

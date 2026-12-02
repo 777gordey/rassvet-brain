@@ -106,8 +106,10 @@ class Signal:
             raise ValueError("Signal requires ID, symbol, signed side")
         if not 0 <= self.decision_ms <= SEAL_MS or not 0 <= self.prob_entry <= 1:
             raise ValueError("Invalid signal clock/probability")
-        if not (0 < self.stop_bp < 10000 and 0 < self.target_bp < 10000 and self.max_hold_ms > 0):
+        if not (0 < self.stop_bp < math.inf and 0 < self.target_bp < math.inf and self.max_hold_ms > 0):
             raise ValueError("Stop, target, or holding period outside supported domain")
+        if self.side==1 and self.stop_bp>=10000:
+            raise ValueError("Long stop implies nonpositive trigger")
         if self.exit_variant not in range(1, 8) or self.order_type not in {"market","limit","stop"}:
             raise ValueError("Unknown exit variant or order type")
         if self.order_type == "limit" and not (self.limit_price and self.limit_price > 0):
@@ -120,6 +122,9 @@ class Signal:
             raise ValueError("Give-back variant requires a frozen fraction")
         if self.exit_variant == 5 and not (self.pred_p50 and self.pred_p50 > 0 and self.q in (0.6, 0.75, 0.9)):
             raise ValueError("Limit target requires a positive median excursion and frozen q")
+        width=self.pred_p50*self.q if self.exit_variant==5 else self.target_bp
+        if not math.isfinite(width) or (self.side==-1 and width>=10000):
+            raise ValueError("Target implies a nonfinite or nonpositive price")
         if self.exit_variant == 6 and not (self.exit_threshold is not None and 0 <= self.exit_threshold <= 1):
             raise ValueError("Learned exit threshold required")
         if self.exit_variant == 2 and self.partial_fraction != 0.5:
@@ -262,7 +267,8 @@ class Portfolio:
         target_bp = sig.pred_p50*sig.q if sig.exit_variant == 5 else sig.target_bp
         target = align(entry*(1+side*target_bp/10000), tick, side)
         if stop <= 0 or target <= 0:
-            raise ValueError("Tick-adjusted barrier is nonpositive")
+            self.counts["nonpositive_tick_barrier"]+=1
+            return
         p = Position(sig, ts, ref, entry, kind, size, size, lev, fee, stop, target, entry, fee)
         p.intrabar = intrabar
         p.slippage = size*abs(entry-ref)

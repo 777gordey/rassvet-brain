@@ -21,6 +21,8 @@ from study_bridge_projection import audited,needs_context,projected,spooled
 
 
 FOUR_HOURS=240*MIN
+SCANNER_FEATURES=("atr_bp","layer_missing","l1_missing","l2_missing","l3_missing","l4_missing",
+                  "funding_missing","is_cusum","is_swing","is_event","pullback_state")
 
 
 def _tick(plan,coin):
@@ -233,7 +235,7 @@ def _event_parts(market,minute,seconds,coin,year,version,a,b,tick,grid_ms,suppli
         window=ready[(ms(ready)>=d0)&(ms(ready)<d0+DAY)]
         dense=_with_flags(minute,state,window,step)
         dense.insert(0,"coin",coin)
-        bundles.add(dense,"dense",tf,clock_ms=step)
+        bundles.add(dense,"dense",tf,clock_ms=step,has_pullback=True,feature_cols=list(SCANNER_FEATURES))
         canonical=window if version=="v2" else window[dense.is_event.astype(bool).values]
         if supplied is not None:
             observed=supplied.events(tf,d0,min(d0+DAY,b))
@@ -252,8 +254,9 @@ def _event_parts(market,minute,seconds,coin,year,version,a,b,tick,grid_ms,suppli
             continue
         first=int(selected.decision_ms.min())
         last=min(SEAL+1,int(selected.decision_ms.max())+FOUR_HOURS+MIN)
-        bars=_label_prices(minute,seconds,first,last)
-        funding,p,m=_funding_labels(market,coin,minute,first,last)
+        execution=market.execution.get(coin,minute)
+        bars=_label_prices(execution,seconds,first,last)
+        funding,p,m=_funding_labels(market,coin,execution,first,last)
         diag["label_funding_proxy_lookups"]+=p
         diag["label_funding_missing_lookups"]+=m
         labels=build_targets(selected,bars,funding,horizon="all",tick=tick)
@@ -268,7 +271,8 @@ def _event_parts(market,minute,seconds,coin,year,version,a,b,tick,grid_ms,suppli
             # Label end is exclusive and is compared to train / validation cutoffs downstream.
             guard(int(finite.min())-1,int(finite.max())-1)
         diag["incomplete_future_label_rows"]+=int(labels.label_end_ms.isna().sum())
-        bundles.add(labels,"events",tf,clock_ms=step)
+        bundles.add(labels,"events",tf,clock_ms=step,has_pullback=True,feature_cols=list(SCANNER_FEATURES),
+                    columns=labels.columns.tolist())
         generated+=len(labels)
     return generated
 
@@ -288,10 +292,11 @@ def _build(unit,plan,tag,workdir,upload,market):
         raise ValueError(f"Unknown matrix source or clock: {source}/{version}")
     if _role(plan,coin) not in ("training","transfer"):
         raise ValueError("Excluded coin in matrix work")
+    market.mode=source
     tick,grid=_tick(plan,coin)
     a,b=year_bounds(year)
     budget=min(SEAL+1,b+FOUR_HOURS+MIN)
-    minute=market.minute_history(coin,budget)
+    minute=market.minute_history(coin,budget,feature_year=year)
     minute["atr_bp"]=atr(market.pkg,minute)
     ctx=market.context(coin,year,b-1)
     # The DATA L3 series is optional for v1. Missing v2 data never masquerades
@@ -322,7 +327,8 @@ def _build(unit,plan,tag,workdir,upload,market):
     trace=dict(status="OK",kind="matrix_summary",coin=coin,year=year,version=version,source=source,
                study_sha=market.pkg.sha,events=ev,timeframes=times,l3_days=len(seconds.files),
                first_available_minute_ms=int(ms(minute.index)[0]),tick=tick,tick_available_ms=grid,
-               **dict(diag),**(supplied.stats if supplied else {}))
+               unverified_source_inputs=sorted(market.unverified),producer_minute_sha256=market.source_digests,
+               **dict(diag),**(supplied.diagnostics() if supplied else {}))
     return [*bundles.result,trace]
 
 
@@ -359,7 +365,7 @@ def _checker(market,workdir):
             for year,yr in rows.groupby(byyear,sort=True):
                 last=int(yr.decision_ms.max())
                 guard(int(yr.decision_ms.min()),last)
-                minute=market.minute_history(coin,last)
+                minute=market.minute_history(coin,last,feature_year=int(year))
                 fine_needed=any(tf in FINE for tf in grouped) or market.plan.get("matrix_version","v1")=="v2"
                 sec=None
                 if fine_needed:

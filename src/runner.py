@@ -53,12 +53,17 @@ def run_units(stage,job,plan,tag):
         data=get_bytes(ref["url"],ref["start_ms"],ref["end_ms"])
         if hashlib.sha256(data).hexdigest()!=ref["sha256"]:raise ValueError("matrix registry index SHA mismatch")
         plan["parts"]=json.loads(gzip.decompress(data))
+    import signal
+    deadline=datetime(2026,12,2,20,30,tzinfo=timezone.utc).timestamp()
+    def deadline_reached(signum,frame):raise TimeoutError("research cutoff 20:30 UTC")
+    if hasattr(signal,"SIGALRM"):signal.signal(signal.SIGALRM,deadline_reached)
     result=[];group=plan["groups"][job]
     for unit in group:
-        if stage=="folds" and time.time()>=datetime(2026,12,2,20,30,tzinfo=timezone.utc).timestamp():
+        if time.time()>=deadline:
             result.append(dict(status="DEADLINE",unit=unit));continue
         for attempt in range(5):
             try:
+                if hasattr(signal,"alarm"):signal.alarm(max(1,int(deadline-time.time())))
                 os.environ["BRAIN_IO_MODE"]="stream" if attempt<2 else "whole_asset_cache"
                 with tempfile.TemporaryDirectory() as tmp:
                     work=Path(tmp)
@@ -76,12 +81,16 @@ def run_units(stage,job,plan,tag):
                     result.extend(rows)
                     break
             except Exception as exc:
+                result.extend(getattr(exc,"receipts",[]))
                 import traceback
                 traceback.print_exc(limit=10)
-                terminal=attempt==4 or isinstance(exc,(ValueError,TypeError,KeyError,ImportError))
+                terminal=attempt==4 or isinstance(exc,(ValueError,TypeError,KeyError,ImportError)) or isinstance(exc.__cause__,(ValueError,TypeError,KeyError,ImportError))
                 result.append(dict(status="FAILED" if terminal else "FAILED_ATTEMPT",attempt=attempt+1,unit=unit,error=str(exc)[:800]))
                 if terminal:break
+                if time.time()>=deadline:break
                 if attempt<4:time.sleep(2**attempt)
+            finally:
+                if hasattr(signal,"alarm"):signal.alarm(0)
     return result
 def fold(unit,plan,tag,work):
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -95,11 +104,21 @@ def fold(unit,plan,tag,work):
     kwargs=dict(sim_commit=os.environ["GITHUB_SHA"],version=version,seed=20261202,
                 audit_n=int(unit.get("audit_n",50)),primary=int(plan.get("horizon",15)),forced_variant=None if plan.get("unlock_exits") else 1,
                 has_pullback=bool(extras.get("has_pullback")),horizon_selection=bool(extras.get("horizon_selection")),regime_split=bool(plan.get("regime_split")))
+    def provisional(path):
+        upload(tag,Path(path))
     try:
-        bundle.run(quarter,out,**kwargs)
-    except Exception:
-        if (out/"quarter_manifest.json").exists():
-            import traceback
-            traceback.print_exc(limit=4)
-        raise
+        bundle.run(quarter,out,on_provisional=provisional,**kwargs)
+        if time.time()>datetime(2026,12,2,20,30,tzinfo=timezone.utc).timestamp():
+            raise TimeoutError("quarter incomplete at cutoff")
+    except Exception as exc:
+        files=[p for p in (out/"quarter_manifest.json",out/"model_fit_registry.jsonl") if p.exists()]
+        if not files:raise
+        uniq=str(time.time_ns())
+        asset=work/("failed_"+version+"_"+quarter+"_"+uniq+".tar.gz")
+        with tarfile.open(asset,"w:gz") as tar:
+            for file in files:tar.add(file,arcname="failed_"+uniq+"_"+file.name)
+        upload(tag,asset)
+        error=RuntimeError(str(exc))
+        error.receipts=[dict(kind="failed_registry",status="RECORDED",quarter=quarter,version=version,asset=asset.name,size=asset.stat().st_size,sha256=hashlib.file_digest(asset.open("rb"),"sha256").hexdigest())]
+        raise error from exc
     return compact_result(quarter,version,out,tag)

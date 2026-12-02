@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from assets import package_at
+from assets import package_at,stream
 from ranges import RangeCache
 from sealed import guard,SEAL
 
@@ -46,6 +46,8 @@ class Package:
             mod=importlib.import_module(name)
             if Path(mod.__file__).resolve().parent.name!=dest.name:
                 raise RuntimeError(f"Different {name} already imported in this worker")
+            if not Path(mod.__file__).is_file():
+                mod=importlib.reload(mod)
             mods.append(mod)
         self.features,self.events,self.layers=mods
         self.sha=sha
@@ -100,10 +102,67 @@ class Market:
                 raise ValueError(f"Ambiguous duplicate price pack {key}")
             self.prices[key]=r
         self.fit_coins=sorted(c for c,r in plan.get("roles",{}).items() if (r.get("role") if isinstance(r,dict) else r)=="training")
+        self.mode=plan.get("source",plan.get("source_mode","brain"))
+        raw=plan.get("study_minutes",[])
+        if isinstance(raw,dict):
+            raw=[x for group in raw.values() for x in (group if isinstance(group,list) else [group])]
+        self.study_minutes={(r.get("coin",r.get("symbol")),int(r["year"])):r for r in raw if isinstance(r,dict)}
+        self.unverified=set()
+        self.source_digests={}
+        self.execution={}
 
     def markers(self,c):
         m=self.plan.get("layer_markers",{}).get(c,{})
         return {m["layer"]:m} if isinstance(m,dict) and m.get("layer") in {"L1","L2","L3","L4"} else m
+
+    def producer(self,c,y):
+        return self.plan.get("study_plans",{}).get(f"{c}:{y}",{})
+
+    def provider(self,c,y,lo,hi,columns=None):
+        """Producer raw OHLCV (right-close timestamp), cryptographically pinned by release digest."""
+        ref=self.study_minutes.get((c,y))
+        if not ref:
+            if (c,y) in self.prices:
+                self.unverified.add(f"{c}:{y}:missing_producer_minute_digest")
+            return None
+        url=ref.get("url",ref.get("browser_download_url",""))
+        exact=f"https://github.com/777gordey/rassvet-study/releases/download/events-v1-{c}/minutes_{c}_{y}.parquet"
+        sha=(ref.get("sha256") or ref.get("digest") or "").removeprefix("sha256:").lower()
+        if url!=exact or not re.fullmatch(r"[a-f0-9]{64}",sha):
+            raise ValueError(f"{c}/{y}: unexpected or unauthenticated producer raw member")
+        a,b=year_bounds(y)
+        p=stream(dict(url=url,sha256=sha,start_ms=a,end_ms=b-1),self.work/"study_minutes")
+        self.source_digests[f"{c}:{y}"]=sha
+        guard(a,b-1)
+        pf=pq.ParquetFile(p)
+        clock=next((k for k in ("timestamp","__index_level_0__") if k in pf.schema_arrow.names),None)
+        if clock is None:
+            raise ValueError("Producer raw minutes lack timestamp column")
+        from study_bridge_supplied import _arrow_clock,_as_ms
+        unit=_arrow_clock(pf.schema_arrow.field(clock).type,clock,{})
+        col=pf.schema.names.index(clock)
+        blocks=[]
+        for i in range(pf.num_row_groups):
+            st=pf.metadata.row_group(i).column(col).statistics
+            if st is None or not st.has_min_max:
+                raise ValueError("Producer minute row group lacks coverage statistics")
+            start,end=_as_ms(st.min,unit),_as_ms(st.max,unit)
+            # Availability midnight can belong to the prior economic minute.
+            guard(start-1,end-1)
+            if start<a or end>b:
+                raise ValueError("Producer raw minute outside economic release year")
+            if end>=lo and start<hi:
+                blocks.append(i)
+        keep=None if columns is None else list(dict.fromkeys([clock,*columns]))
+        guard(a,b-1)
+        f=pf.read_row_groups(blocks,columns=keep).to_pandas(ignore_metadata=True)
+        tag=f.pop(clock)
+        f.index=pd.DatetimeIndex(pd.to_datetime(tag,utc=True,unit=unit if pd.api.types.is_integer_dtype(tag) else None),name="timestamp")
+        if len(f):
+            times=ms(f.index)
+            guard(times.min()-1,times.max()-1)
+            f=f.loc[(times>=lo)&(times<hi)]
+        return f
 
     def member(self,c,y,kind,first,last,cols=None):
         item=self.prices.get((c,y))
@@ -143,6 +202,10 @@ class Market:
         # whose final minute becomes visible on January 1 at 00:00 of the next year.
         def reader(sym,year,columns):
             a,b=year_bounds(year)
+            if self.mode=="study":
+                exact=self.provider(sym,year,a,min(b+1,cutoff+1),columns)
+                if exact is not None:
+                    return exact
             b=min(b,cutoff-MIN+1)
             if a>=b:
                 return pd.DataFrame(columns=columns,index=pd.DatetimeIndex([],tz="UTC"))
@@ -150,9 +213,16 @@ class Market:
             idx=pd.to_datetime(f.pop("ts_ms")+MIN,unit="ms",utc=True)
             f.index=pd.DatetimeIndex(idx,name="timestamp")
             return f
-        return self.pkg.layers.peer_context(c,y,self.fit_coins,reader)
+        source=self.producer(c,y) if self.mode=="study" else {}
+        if self.mode=="study" and not source:
+            self.unverified.add(f"{c}:{y}:missing_producer_peer_plan")
+        peers=source.get("peers",self.fit_coins)
+        ctx=self.pkg.layers.peer_context(c,y,peers,reader)
+        if source and not source.get("ranks_complete"):
+            ctx={k:v for k,v in ctx.items() if not k.startswith("rank_") and k!="market_up_share"}
+        return ctx
 
-    def minute_history(self,c,cutoff):
+    def minute_history(self,c,cutoff,feature_year=None):
         """Only fully closed minutes at or before cutoff, starting at observed listing."""
         if cutoff>SEAL+1:
             raise ValueError("Unsealed feature cutoff")
@@ -164,6 +234,7 @@ class Market:
         f=f.rename(columns={"taker_buy_base":"taker_buy_volume"})
         idx=pd.to_datetime(f.pop("ts_ms")+MIN,unit="ms",utc=True)
         f.index=pd.DatetimeIndex(idx,name="timestamp")
+        self.execution[c]=f[[v for v in ("open","high","low","close","mark_open") if v in f]]
         if "mark_close" in f:
             f["mark_price"]=f.mark_close
         tick=self.plan.get("ticks",{}).get(c)
@@ -183,13 +254,34 @@ class Market:
             # the first minute close following the actual settlement timestamp.
             stamp=obs.index.ceil("min")
             f["funding_settlement"]=obs.set_axis(stamp).groupby(level=0).sum().reindex(f.index,fill_value=0)
-            rate=obs.set_axis(stamp).groupby(level=0).last().reindex(f.index,method="ffill",tolerance=pd.Timedelta("24h"))
+            rate=obs.reindex(f.index,method="ffill",tolerance=pd.Timedelta("24h"))
             f["funding_rate"]=rate.fillna(0.)
-            f["funding_change"]=obs.diff().set_axis(stamp).groupby(level=0).last().reindex(f.index,method="ffill",tolerance=pd.Timedelta("24h"))
+            actual=obs.set_axis(stamp).groupby(level=0).sum()
+            cadence=actual.index.to_series().diff()
+            f["funding_change"]=actual.diff().where(cadence.eq(cadence.shift())).reindex(f.index,method="ffill",tolerance=pd.Timedelta("24h"))
             f["funding_missing"]=rate.isna().astype("uint8")
         markers=self.markers(c)
         # Use economic archive year, not the next year's first availability boundary.
         years=(f.index-pd.Timedelta(milliseconds=1)).year
+        if self.mode=="study":
+            y=int(feature_year if feature_year is not None else as_time(cutoff).year)
+            source=self.producer(c,y)
+            if not source:
+                self.unverified.add(f"{c}:{y}:missing_producer_layer_plan")
+            else:
+                markers=source.get("markers",{})
+            pieces=[]
+            for archive_year,g in f.groupby(years,sort=False):
+                aa,bb=year_bounds(int(archive_year))
+                exact=self.provider(c,int(archive_year),aa,min(bb+1,cutoff+1))
+                fallback=g.drop(columns=["tick_size"],errors="ignore")
+                pieces.append(exact if exact is not None else fallback)
+            original=pd.concat(pieces).sort_index()
+            if original.index.has_duplicates:
+                raise ValueError("Overlapping exact producer minute years")
+            # matrix.publish enriches the full previous history using THIS
+            # shard's markers/year, and uses the raw, already produced base.
+            return self.pkg.layers.enrich_minutes(markers,c,y,original)
         out=[]
         for year,g in f.groupby(years,sort=False):
             out.append(self.pkg.layers.enrich_minutes(markers,c,int(year),g))

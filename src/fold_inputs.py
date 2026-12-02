@@ -279,14 +279,22 @@ class EventSource:
         return pd.concat(parts,ignore_index=True) if parts else pd.DataFrame(columns=["coin","decision_ms",*cols])
 
     def sample_training(self,cols,coins,first,last,label_cutoff,cap,seed):
+        return self.sample_where(cols,coins,first,last,label_cutoff,cap,seed)
+
+    def sample_where(self,cols,coins,first,last,label_cutoff,cap,seed,field=None,boundary=None,high=None):
         from models import stable_hash
         meta=["coin","decision_ms","__part","__rg"]
+        if field:
+            meta.append(field)
         if label_cutoff is not None:
             meta.append("label_end_ms")
         src=self.filtered(first,last,coins,None,seed)
         keys=[]
         seen,n=0,0
         for f in src(meta):
+            if field:
+                raised=f[field]>boundary
+                f=f.loc[raised if high else ~raised]
             if label_cutoff is not None:
                 f=f.loc[f.label_end_ms<=label_cutoff]
             if not len(f):
@@ -403,10 +411,14 @@ class BarsSource:
     def __init__(self,owner):
         self.owner=owner
         self.cols=[]
+        self.allowed=set(owner.roles)
         self.last_diagnostics={}
 
     def set_features(self,cols):
         self.cols=tuple(dict.fromkeys(cols))
+
+    def set_roles(self,coins):
+        self.allowed=set(coins)&set(self.owner.roles)
 
     def _coin(self,c,a,b,counts):
         s=self.owner.store
@@ -487,9 +499,9 @@ class BarsSource:
 
     def __call__(self,a,b):
         guard(a,b-1)
-        diagnostics={c:Counter() for c in self.owner.roles}
+        diagnostics={c:Counter() for c in self.allowed}
         self.last_diagnostics=diagnostics
-        chains=[self._coin(c,a,b,diagnostics[c]) for c in sorted(self.owner.roles)]
+        chains=[self._coin(c,a,b,diagnostics[c]) for c in sorted(self.allowed)]
         for t,rows in groupby(merge(*chains,key=lambda r:(r[0],r[1])),key=lambda r:r[0]):
             bars,fr,states={},{},[]
             for _,c,bar,rate,known in rows:
@@ -576,7 +588,8 @@ class FoldInputs:
             raise ValueError(f"{coin}: mixed declared dense feature intervals need explicit freshness by source")
         return next(iter(values),self.step_ms)
 
-    def run(self,quarter,outdir,*,sim_commit,**opts):
+    def run(self,quarter,outdir,*,sim_commit,on_provisional=None,**opts):
         from evaluate_quarter import evaluate_quarter
         return evaluate_quarter(self.events,self.features,self.bars,quarter,self.roles,outdir,
-                                ticks=self.ticks,sim_commit=sim_commit,truncate_features=self.truncate,**opts)
+                                ticks=self.ticks,sim_commit=sim_commit,truncate_features=self.truncate,
+                                on_provisional=on_provisional,**opts)

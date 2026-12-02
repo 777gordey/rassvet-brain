@@ -28,13 +28,21 @@ def compact_quarter(outdir):
                coins={},years={},strata={},days={},regimes=[],excursions=[],equity={},
                available_branches=sorted(b for r,b in inventories if r=="training"))
     common=None
-    sample=pd.DataFrame(columns=SAMPLE_FIELDS+["entry_ms","exit_ms","regime","hash","year"])
+    sample=pd.DataFrame(columns=SAMPLE_FIELDS+["entry_ms","exit_ms","regime","expected_value_bp","feature_evidence","hash","year"])
     slim=METRIC_COLS+["entry_price","maker_notional","turnover_notional","sim_commit","regime"]
     for role,branch in sorted(inventories):
         if role=="transfer" and branch!="selected":
             continue
         is_selected=role=="training" and branch=="selected"
-        columns=(list(dict.fromkeys(SAMPLE_FIELDS+slim)) if is_selected else slim)
+        if is_selected:
+            import pyarrow.parquet as pq
+            from summary_io import guard
+            guard(a,b-1)
+            schema=pq.read_schema(dest/"trades.parquet").names
+            extras=[k for k in ("expected_value_bp","feature_evidence") if k in schema]
+            columns=list(dict.fromkeys(SAMPLE_FIELDS+slim+extras))
+        else:
+            columns=slim
         frame=readfold(rec,"trades",filters=[("role","=",role),("branch","=",branch)],columns=columns)
         clean_trades(frame,rec,roles,role)
         declared=inventories[(role,branch)].get("counts",{}).get("completed",0)
@@ -62,7 +70,7 @@ def compact_quarter(outdir):
             for (coin,yr),g in frame.groupby(["coin","year"]):
                 stats["strata"][f"{coin}:{yr}"]=len(g)
                 sample_parts.append(g.sort_values(["hash","trade_id"]).head(2000))
-            sample=pd.concat(sample_parts,ignore_index=True)[sample.columns]
+            sample=pd.concat(sample_parts,ignore_index=True).reindex(columns=sample.columns)
     aligned_entries=None
     for i in range(1,8):
         branch=f"v{i}"

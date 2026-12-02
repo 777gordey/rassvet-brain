@@ -117,7 +117,8 @@ def signal(row,p,fold,seed,version):
     # Stops/targets use past-conditioned excursion heads. A range inconsistent
     # with a strictly positive price is an inadmissible order, counted upstream.
     stop,target = max(16.,q(other,50)),max(16.,q(direct,50))
-    if not (0 < stop < 10000 and 0 < target < 10000):
+    enforces_lower_price=stop if side==1 else (q(direct,50)*setting if p.variant==5 else target)
+    if not (np.isfinite(stop) and np.isfinite(target) and 0<enforces_lower_price<10000):
         return None
     observation={}
     for n,c in enumerate(fold.cols[:3]):
@@ -145,11 +146,16 @@ def account_list(policies,roles,ticks,seed,commit,keep_equity):
     return acc
 
 
-def clock_blocks(bars_for,first,last,folds,needs_exit,cols):
+def clock_blocks(bars_for,first,last,folds,exit_groups,coins):
+    allowed=set(coins)
+    if hasattr(bars_for,"set_roles"):
+        bars_for.set_roles(allowed)
     if hasattr(bars_for,"set_features"):
         needed={"atr_bp","pullback_state"}
-        if needs_exit:
+        if exit_groups:
             for group,fold in folds.items():
+                if group not in exit_groups:
+                    continue
                 needed.update(("lag1_"+c if group=="lag" else c) for c in [*fold.cols,"atr_bp"])
         bars_for.set_features(sorted(needed))
     source = iter(bars_for(first,last))
@@ -158,21 +164,28 @@ def clock_blocks(bars_for,first,last,folds,needs_exit,cols):
         if not batch:
             break
         frames = []
+        scoped=[]
         for record in batch:
             if len(record)!=3:
                 raise ValueError("clock batches require bars, funding and causal feature frame")
-            bars,_,closed = record
+            bars,funding,closed = record
             if not bars:
                 raise ValueError("empty bar batch")
             when = next(iter(bars.values())).ts_ms
             if when<first or when>=last or any(b.end_ms>=last for b in bars.values()):
                 raise ValueError("bar clock exceeds evaluation interval")
+            bars={c:v for c,v in bars.items() if c in allowed}
+            if not bars:
+                continue
+            scoped.append((bars,{c:v for c,v in (funding or {}).items() if c in allowed}))
             if closed is not None and len(closed):
                 if isinstance(closed,pd.DataFrame):
+                    closed=closed.loc[closed.coin.isin(allowed)]
                     if (closed.decision_ms!=when).any() or closed.coin.duplicated().any():
                         raise ValueError("closed-clock feature availability mismatch")
                     frames.append(closed)
                 else:
+                    closed=[r for r in closed if r["coin"] in allowed]
                     if any(r["decision_ms"]!=when for r in closed):
                         raise ValueError("feature row unavailable at execution clock")
                     frames.extend(closed)
@@ -185,8 +198,10 @@ def clock_blocks(bars_for,first,last,folds,needs_exit,cols):
                 for t,c,v in zip(f.decision_ms,f.coin,f.pullback_state):
                     if np.isfinite(v):
                         pullbacks.setdefault(t,{})[c]=int(np.sign(v))
-            if needs_exit:
+            if exit_groups:
                 for group,fold in folds.items():
+                    if group not in exit_groups:
+                        continue
                     names = {c:("lag1_"+c if group=="lag" else c) for c in [*fold.cols,"atr_bp"]}
                     if not set(names.values()).issubset(f.columns):
                         continue
@@ -201,7 +216,7 @@ def clock_blocks(bars_for,first,last,folds,needs_exit,cols):
                         dest = exits.setdefault((group,t),{})
                         dest[c,1]=float(pl)
                         dest[c,-1]=float(ps)
-        for bars,funding,_ in batch:
+        for bars,funding in scoped:
             t = next(iter(bars.values())).ts_ms
             yield t,bars,funding or {},{g:exits.get((g,t),{}) for g in folds},pullbacks.get(t,{})
 
@@ -218,8 +233,8 @@ def replay(*,rows,bars_for,first,last,folds,roles,ticks,policies,seed,version,co
     bar_count=defaultdict(int)
     bench={}
     bench_charge=0.
-    need_exit=any(p.variant==6 for p in policies)
-    for t,bars,fund,probs,pulls in clock_blocks(bars_for,first,last,folds,need_exit,None):
+    exit_groups={p.group for p in policies if p.variant==6}
+    for t,bars,fund,probs,pulls in clock_blocks(bars_for,first,last,folds,exit_groups,roles):
         rows_now=[]
         while nxt is not None and nxt["decision_ms"]<=t:
             if nxt["decision_ms"]<t or nxt["coin"] not in bars:

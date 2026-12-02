@@ -37,6 +37,8 @@ class Supplied:
         self.coin,self.year,self.version=coin,year,version
         self.stats=dict(supplied_features_checked=0,supplied_feature_cells_different=0,
                         supplied_extra_event_times=0,supplied_missing_causal_times=0)
+        self.family={}
+        self.clock={}
         obj=market.plan.get("study_manifests",{}).get(coin,[])
         if isinstance(obj,dict):
             obj=obj.get("rows",obj.get(str(year),obj.get(year,[])))
@@ -60,6 +62,10 @@ class Supplied:
                                   end_ms=b-1))
         if not self.rows:
             raise ValueError(f"{coin}/{year}/{version}: no supplied pinned causal event or feature members")
+        scanner="1m" if version=="v1" else "5s"
+        presence={r["kind"] for r in self.rows if r["timeframe"]==scanner}
+        if presence!={"features","events"}:
+            raise ValueError(f"{coin}/{year}/{version}: supplied matrix lacks genuine {scanner} scanner features or events")
 
     def _read(self,row,lo,hi,kind,columns=None):
         if lo>=hi:
@@ -132,7 +138,49 @@ class Supplied:
             mismatch=~((left==right)|(np.isnan(left)&np.isnan(right)))
             self.stats["supplied_features_checked"]+=int(right.size)
             self.stats["supplied_feature_cells_different"]+=int(mismatch.sum())
+            positions=computed.index.get_indexer(common)
+            for j in np.flatnonzero(mismatch.any(axis=0)):
+                different=mismatch[:,j]
+                own=left[different,j]
+                theirs=right[different,j]
+                both=np.isfinite(own)&np.isfinite(theirs)
+                diff=np.abs(own[both].astype(float)-theirs[both].astype(float))
+                family=cols[j].split("__",2)[1]
+                key=(tf,family)
+                stat=self.family.setdefault(key,dict(timeframe=tf,family=family,different=0,own_missing=0,
+                         supplied_missing=0,both_finite=0,max_abs_delta=None,sum_abs_delta=0.,
+                         previous_native_close_exact=0,comparable_previous_native_close=0))
+                stat["different"]+=len(own)
+                stat["own_missing"]+=int((~np.isfinite(own)&np.isfinite(theirs)).sum())
+                stat["supplied_missing"]+=int((np.isfinite(own)&~np.isfinite(theirs)).sum())
+                stat["both_finite"]+=int(both.sum())
+                if len(diff):
+                    stat["sum_abs_delta"]+=float(diff.sum())
+                    stat["max_abs_delta"]=max(stat["max_abs_delta"] or 0.,float(diff.max()))
+                valid=positions[different]>0
+                prev=computed[cols[j]].iloc[positions[different][valid]-1].to_numpy(dtype=float)
+                other=theirs[valid]
+                pair=np.isfinite(prev)&np.isfinite(other)
+                stat["comparable_previous_native_close"]+=int(pair.sum())
+                stat["previous_native_close_exact"]+=int((prev[pair]==other[pair]).sum())
+            flags=mismatch.sum(axis=1)
+            for hour,label in ((common.hour,"utc_hour"),):
+                for h in np.unique(hour):
+                    group=hour==h
+                    key=(tf,int(h))
+                    v=self.clock.setdefault(key,dict(timeframe=tf,utc_hour=int(h),cells=0,different=0))
+                    v["cells"]+=int(group.sum()*len(cols))
+                    v["different"]+=int(flags[group].sum())
             # Sparse supplier values are authoritative; dense missing timestamps use
             # the same package and are independently recomputable from sealed bars.
             computed.loc[common,cols]=right
         return computed
+
+    def diagnostics(self):
+        fam=sorted(self.family.values(),key=lambda g:(-g["different"],g["timeframe"],g["family"]))
+        for g in fam:
+            g["mean_abs_delta"]=g["sum_abs_delta"]/g["both_finite"] if g["both_finite"] else None
+        timing=sorted(self.clock.values(),key=lambda g:(-g["different"],g["timeframe"],g["utc_hour"]))
+        return dict(**self.stats,discrepancy_families=len(fam),discrepancy_top_families=fam[:30],
+                    discrepancy_omitted_cells=sum(g["different"] for g in fam[30:]),
+                    discrepancy_top_clock_buckets=timing[:24])

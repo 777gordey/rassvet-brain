@@ -20,6 +20,12 @@ SCREEN_CAP = 5_000
 BASE_SEED = 20261202
 
 
+class InsufficientHistory(ValueError):
+    def __init__(self,message,**details):
+        super().__init__(message)
+        self.details=details
+
+
 def batches(source, columns):
     columns = list(dict.fromkeys(columns))
     if isinstance(source, pd.DataFrame):
@@ -204,7 +210,7 @@ def shuffle_targets(frame,seed):
     out = frame.copy()
     rng = np.random.default_rng(seed)
     month = pd.to_datetime(frame.decision_ms,unit="ms",utc=True).dt.strftime("%Y-%m")
-    cs = [c for c in TARGETS if c != "label_end_ms"]
+    cs = [c for c in TARGETS if c != "label_end_ms" and c in frame]
     for idx in frame.groupby([frame.coin,month],sort=True).indices.values():
         out.iloc[idx,out.columns.get_indexer(cs)] = frame.iloc[rng.permutation(idx)][cs].to_numpy()
     return out
@@ -217,12 +223,17 @@ class ExitScores:
 
 
 class Fold:
-    def __init__(self, fit, cal, tune, cols, seed, primary=15):
+    def __init__(self, fit, cal, tune, cols, seed, primary=15,control=False):
         if min(map(len,[fit,cal,tune])) == 0:
-            raise ValueError("empty fit/calibration/tuning after purge and embargo")
+            raise InsufficientHistory("empty fit/calibration/tuning after purge and embargo",
+                                      block_rows=[len(f) for f in (fit,cal,tune)])
         if any(f["y_"+s].nunique()!=2 for f in (fit,cal,tune) for s in SIDES):
-            raise ValueError("both classes required per side across fit/calibration/tuning")
+            raise InsufficientHistory("both classes required per side across fit/calibration/tuning",
+                class_counts={f"{k}_{s}":{str(a):int(b) for a,b in f["y_"+s].value_counts().items()}
+                              for k,f in zip(("fit","cal","tune"),(fit,cal,tune)) for s in SIDES})
         self.cols, self.primary = list(cols),primary
+        self.kinds=("lgb",) if control else ("logit","lgb")
+        self.horizons=(primary,) if control else HORIZONS
         self.encoder = Encoder(fit,cols)
         x, xc, xt = (self.encoder(frame) for frame in (fit,cal,tune))
         self.entry, self.exit, self.calibrators, self.thresholds, self.payoffs = {},{},{},{},{}
@@ -239,7 +250,7 @@ class Fold:
             # Choose threshold with largest balanced accuracy on earlier timestamps.
             score = lambda v: ((ep[actual]>=v).mean() if actual.any() else 0) + ((ep[~actual]<v).mean() if (~actual).any() else 0)
             self.exit_thresholds[side] = float(max(eth,key=lambda v:(score(v),v)))
-            for kind in ("logit","lgb"):
+            for kind in self.kinds:
                 key = (kind,side)
                 self.entry[key] = classifier(x,y,kind,seed)
                 raw = prob(self.entry[key],xc)
@@ -266,7 +277,7 @@ class Fold:
                 self.thresholds[key] = float(-max(choices)[2]) if choices else 2.
         self.qmodels = {}
         for direction in ("up","down"):
-            for h in HORIZONS:
+            for h in self.horizons:
                 y = fit[f"{direction}_bp_{h}m"].to_numpy(np.float32)
                 for q in LEVELS:
                     if np.all(y == y[0]):
@@ -279,19 +290,20 @@ class Fold:
         x = self.encoder(frame)
         return ExitScores(*(prob(self.exit[s],x) for s in SIDES))
 
-    def score(self,frame,all_horizons=True):
+    def score(self,frame,all_horizons=True,include_exit_prob=True,kinds=None):
         x = self.encoder(frame)
         out = frame[[c for c in [*KEY,"atr_bp","pullback_state",*TARGETS] if c in frame]].copy()
         out["regime"] = np.where(frame.atr_bp > self.regime_boundary,"high","low")
         for direction in ("up","down"):
-            for h in (HORIZONS if all_horizons else (self.primary,)):
+            for h in (self.horizons if all_horizons else (self.primary,)):
                 v = np.maximum(0,np.sort(np.column_stack([quantile_prediction(self.qmodels[direction,h,q],x) for q in LEVELS]),axis=1))
                 for k, q in enumerate(LEVELS):
                     out[f"{direction}_{h}_p{int(100*q)}"] = v[:,k]
         for side in SIDES:
-            out["exit_"+side+"_prob"] = prob(self.exit[side],x)
+            if include_exit_prob:
+                out["exit_"+side+"_prob"] = prob(self.exit[side],x)
             out["exit_"+side+"_threshold"]=self.exit_thresholds[side]
-        for kind in ("logit","lgb"):
+        for kind in (self.kinds if kinds is None else kinds):
             e = []
             for side,direction,other in (("long","up","down"),("short","down","up")):
                 key = (kind,side)
@@ -320,6 +332,9 @@ def fit_predict_fold(source,feature_cols,roles,quarter,seed=BASE_SEED,primary=15
     cal_end = first + int((start-first)*.85)
     screened,ns = gather(source,[*feature_cols,"net_long_bp","net_short_bp"],coins,first,fit_end,
                          fit_end-MAX_HORIZON_MS,SCREEN_CAP,seed)
+    if screened.empty:
+        raise InsufficientHistory("no prior fit rows after purge and embargo",first_training_ms=first,
+                                  fit_cutoff_ms=fit_end-MAX_HORIZON_MS,screened=0)
     cols,rank = select_features(screened,feature_cols)
     want = [*cols,"atr_bp",*TARGETS]
     parts = []
@@ -334,14 +349,18 @@ def fit_predict_fold(source,feature_cols,roles,quarter,seed=BASE_SEED,primary=15
     if include_shuffle:
         # Re-screen using shuffled targets too; otherwise the null benefits from
         # feature selection performed using the real labels.
-        s_screen, _ = gather(source,[*feature_cols,*TARGETS],coins,first,fit_end,
+        s_screen, _ = gather(source,[*feature_cols,"net_long_bp","net_short_bp"],coins,first,fit_end,
                              fit_end-MAX_HORIZON_MS,SCREEN_CAP,seed)
         shuffle_cols,_ = select_features(shuffle_targets(s_screen,seed),feature_cols)
         shparts = []
+        needed=[c for c in TARGETS if not c.startswith(("up_bp_","down_bp_")) or c.endswith(f"_{primary}m")]
         for j,(a,b) in enumerate(((first,fit_end),(fit_end,cal_end),(cal_end,start))):
             f,_ = gather(source,[*shuffle_cols,"atr_bp",*TARGETS],coins,a,b,b-MAX_HORIZON_MS,FIT_CAP,seed)
-            shparts.append(shuffle_targets(f.dropna(subset=list(TARGETS)).reset_index(drop=True),seed+j))
-        shuffled = Fold(*shparts,shuffle_cols,seed,primary)
+            # Keep the real fit's full target eligibility test before projecting
+            # unused auxiliary labels out of the shuffled control.
+            f=f.dropna(subset=list(TARGETS))[[*dict.fromkeys([*KEY,*shuffle_cols,"atr_bp",*needed])]].reset_index(drop=True)
+            shparts.append(shuffle_targets(f,seed+j))
+        shuffled = Fold(*shparts,shuffle_cols,seed,primary,control=True)
     meta = dict(quarter=str(quarter),oos_start_ms=start,oos_end_ms=end,first_ms=first,
                 fit_end_ms=fit_end,cal_end_ms=cal_end,purge_embargo_ms=MAX_HORIZON_MS,
                 row_counts_fit_cal_tune=counts,screened=[ns,len(screened)],feature_rank=rank,
@@ -363,6 +382,15 @@ class RegimeInput:
               if hasattr(self.source,"filtered") else self.source)
         return RegimeInput(base,self.boundary,self.group)
 
+    def sample_training(self,cols,roles,first,last,label_cutoff,cap,seed):
+        if hasattr(self.source,"sample_where"):
+            return self.source.sample_where(cols,roles,first,last,label_cutoff,cap,seed,
+                                            "atr_bp",self.boundary,self.group=="high")
+        # The in-memory/synthetic fallback follows the same selection ordering.
+        def masked(columns):
+            yield from self(columns)
+        return gather(masked,cols,roles,first,last,label_cutoff,cap,seed)
+
 
 class RegimeFold:
     """Two complete model sets; dispatch is decided by a fit-only global ATR split."""
@@ -375,13 +403,13 @@ class RegimeFold:
         self.thresholds={f"{g}:{k}":v for g,f in self.groups.items() for k,v in f.thresholds.items()}
         self.exit_thresholds={f"{g}:{k}":v for g,f in self.groups.items() for k,v in f.exit_thresholds.items()}
 
-    def score(self,frame,all_horizons=True):
+    def score(self,frame,all_horizons=True,include_exit_prob=True,kinds=None):
         out=[]
         high=frame.atr_bp>self.regime_boundary
         for g,f in self.groups.items():
             part=frame.loc[high if g=="high" else ~high]
             if not part.empty:
-                v=f.score(part,all_horizons)
+                v=f.score(part,all_horizons,include_exit_prob,kinds)
                 v["regime"]=g
                 out.append(v)
         return pd.concat(out).reindex(frame.index)

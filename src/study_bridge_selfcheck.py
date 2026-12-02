@@ -25,6 +25,10 @@ class FixtureMarket(Market):
         self.pkg=Package(plan["study_sha"],self.work)
         self.fit_coins=["BTCUSDT"]
         self.cache=None
+        self.mode="brain"
+        self.execution={}
+        self.unverified=set()
+        self.source_digests={}
         begin=int(pd.Timestamp("2019-12-31T12:00Z").timestamp()*1000)
         count=1500
         rng=np.random.default_rng(905)

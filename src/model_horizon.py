@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 from sklearn.isotonic import IsotonicRegression
 from model_targets import HORIZONS,MAX_HORIZON_MS
-from models import (Constant,Encoder,FIT_CAP,SCREEN_CAP,batches,classifier,first_training_ms,
+from models import (Constant,Encoder,FIT_CAP,SCREEN_CAP,InsufficientHistory,batches,classifier,first_training_ms,
                     gather,prob,quarter_window,select_features)
 
 HEAD=("y_long","y_short","net_long_bp","net_short_bp")
@@ -42,6 +42,16 @@ class HorizonSource:
     def earliest(self,coins,last):
         return first_training_ms(self.source,coins,last)
 
+    def sample_where(self,cols,roles,first,last,label_cutoff,cap,seed,field,boundary,high):
+        if hasattr(self.source,"sample_where"):
+            f,n=self.source.sample_where(self.physical(cols),roles,first,last,label_cutoff,cap,seed,field,boundary,high)
+            return self.canonical(f,cols),n
+        def masked(columns):
+            for f in self(list(dict.fromkeys([*columns,field]))):
+                over=f[field]>boundary
+                yield f.loc[over if high else ~over,columns]
+        return gather(masked,cols,roles,first,last,label_cutoff,cap,seed)
+
 
 def choose_horizon(source,features,roles,quarter,seed,registry,horizon_maps=None):
     start,_=quarter_window(quarter)
@@ -54,6 +64,8 @@ def choose_horizon(source,features,roles,quarter,seed,registry,horizon_maps=None
     for h in HORIZONS:
         mapped=HorizonSource(source,h,None if horizon_maps is None else horizon_maps[h])
         screen,_=gather(mapped,[*features,"net_long_bp","net_short_bp"],coins,first,up,up-MAX_HORIZON_MS,SCREEN_CAP,seed)
+        if screen.empty:
+            raise InsufficientHistory("no prior fit rows after purge and embargo",first_training_ms=first,fit_cutoff_ms=up-MAX_HORIZON_MS)
         if screen[["net_long_bp","net_short_bp"]].isna().all().any():
             raise ValueError(f"C5 {h}m has no eligible fit-period net targets")
         selected,_=select_features(screen,features)

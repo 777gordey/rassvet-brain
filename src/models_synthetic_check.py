@@ -4,6 +4,7 @@ import json
 import tempfile
 import warnings
 import argparse
+from time import perf_counter
 import numpy as np
 import pandas as pd
 
@@ -91,6 +92,16 @@ def check_targets():
         ref=reference_targets(ev,varied,f,horizon=h,tick=.01)
         for side in ("long","short"):
             assert np.allclose(forward[f"net_{side}_bp_{h}m"],ref[f"net_{side}_bp"],atol=1e-10,equal_nan=True)
+    n=32_768
+    j=np.arange(n)
+    y=100*np.exp(.02*np.sin(j/91))
+    bulk=pd.DataFrame(dict(ts_ms=j*60_000,span_ms=60_000,open=y,high=y*1.001,low=y*.999,close=y))
+    intent=pd.DataFrame(dict(coin="S",decision_ms=j[:-240]*60_000,atr_bp=24.))
+    timer=perf_counter()
+    scored=build_targets(intent,bulk,None,horizon="all",tick=.01)
+    secs=perf_counter()-timer
+    assert scored.label_end_ms.notna().all()
+    return dict(events=len(intent),all_target_horizons=5,seconds=round(secs,4))
 
 
 def parquet_inputs(frame,clock,roles,ticks,folder,trunc):
@@ -127,11 +138,18 @@ def parquet_inputs(frame,clock,roles,ticks,folder,trunc):
 
 def run(regime=False,choose_horizon=False,parquet=False):
     warnings.filterwarnings("ignore",message="X does not have valid feature names")
-    check_targets()
+    label_benchmark=check_targets()
     frame,clock,roles,trunc=fixtures()
     ticks={c:.01 for c in roles}
     with tempfile.TemporaryDirectory(prefix="model_fixture_",dir=Path(__file__).parent) as tmp:
-        opts=dict(sim_commit="SYNTHETIC",has_pullback=True,regime_split=regime,horizon_selection=choose_horizon)
+        provisional=[]
+        start_time=perf_counter()
+        def capture(path):
+            preview=json.loads(path.read_text(encoding="utf-8"))
+            assert preview["status"]=="RAW_PREFIX_AUDIT_PENDING" and not preview["discovery_gate_evaluated"]
+            assert not (Path(tmp)/"pc_stats.json").exists()
+            provisional.append((preview,perf_counter()-start_time))
+        opts=dict(sim_commit="SYNTHETIC",has_pullback=True,regime_split=regime,horizon_selection=choose_horizon,on_provisional=capture)
         if parquet:
             inp=parquet_inputs(frame,clock,roles,ticks,tmp,trunc)
             result=inp.run("2021Q2",tmp,**opts)
@@ -143,6 +161,11 @@ def run(regime=False,choose_horizon=False,parquet=False):
         assert all((path/name).is_file() for name in ("pc_stats.json","pc_sample.parquet"))
         trades=pd.read_parquet(path/"trades.parquet")
         selected=trades[(trades.role=="training")&(trades.branch=="selected")].reset_index(drop=True)
+        summary=next(r for r in provisional[0][0]["branches"] if r["role"]=="training" and r["branch"]=="selected")
+        assert summary["trades"]==len(selected)
+        assert abs(summary["sum_net_bp"]-selected.net_bp.sum())<1e-8
+        assert abs(summary["sum_funding_bp"]-selected.funding_bp.sum())<1e-8
+        assert abs(summary["sum_fees_bp"]-selected.fees_bp.sum())<1e-8
         assert np.isfinite(selected.expected_value_bp).all() and all(json.loads(e) for e in selected.feature_evidence)
         assert len(selected)>0 and trades[trades.role=="transfer"].coin.eq("SIMXUSDT").all()
         assert selected.coin.isin(["SIM1USDT","SIM2USDT"]).all()
@@ -159,6 +182,9 @@ def run(regime=False,choose_horizon=False,parquet=False):
                     selected_train_trades=len(selected),exit_variants=len(ev),matched_entries=int(ev.trades.iloc[0]),
                     quarter=result["quarter"],raw_feature_replays=result["truncation"]["checked"],
                     tested_branches=sorted(trades.branch.unique()),registry_rows=result["registry_rows"])
+        report["synthetic_wall_seconds_before_prefix"]=round(provisional[0][1],3)
+        report["synthetic_wall_seconds_total"]=round(perf_counter()-start_time,3)
+        report["vector_label_benchmark"]=label_benchmark
         if choose_horizon:
             assert result["horizon_selection"]["winner_m"]==60
             report["horizon_winner_m"]=60
