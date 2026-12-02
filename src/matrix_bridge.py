@@ -349,7 +349,8 @@ def _build(unit,plan,tag,workdir,upload,market):
         raise ValueError("No complete native feature frame")
     for row in bundles.result:
         row.update(role=_role(plan,coin))
-    trace=dict(status="OK",kind="matrix_summary",coin=coin,year=year,version=version,source=source,
+    from data_transport import LAYER_GAPS
+    trace=dict(data_partition_gaps=[g for g in LAYER_GAPS if g["symbol"]==coin],status="OK",kind="matrix_summary",coin=coin,year=year,version=version,source=source,
                study_sha=market.pkg.sha,events=ev,timeframes=times,l3_days=len(seconds.files),
                first_available_minute_ms=int(ms(minute.index)[0]),tick=tick,tick_available_ms=grid,
                unverified_source_inputs=sorted(market.unverified),producer_minute_sha256=market.source_digests,

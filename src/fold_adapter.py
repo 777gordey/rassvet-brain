@@ -32,11 +32,12 @@ def make_inputs(plan,quarter,workdir):
     if not features:raise ValueError("missing explicit point-in-time model features")
     cache=RangeCache(Path(workdir)/"range_cache")
     from mixed_prefix import bind_prefix
+    from study_bridge_market import raw_price_resolver
     check=bind_prefix(plan,cache,workdir)
     step=5000 if plan.get("matrix_version")=="v2" else 60000
     ticks={s:float(t) for s,t in plan["ticks"].items()}
     kwargs={}
     if plan.get("select_horizon"):kwargs["horizon_selection"]=True
-    bundle=FoldInputs(parts,features,ticks=ticks,roles=roles,resolve=cache.resolve,truncate=check,step_ms=step,
+    bundle=FoldInputs(parts,features,ticks=ticks,roles=roles,resolve=raw_price_resolver(cache),truncate=check,step_ms=step,
                       clock_by_coin_year=plan.get("clock_by_coin_year"))
     return bundle,features,dict(has_pullback=has_pullback,**kwargs)

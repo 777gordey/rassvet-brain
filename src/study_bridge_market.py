@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import importlib
+from contextlib import contextmanager
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 import re
 import numpy as np
 import pandas as pd
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from assets import package_at,stream
@@ -50,6 +53,8 @@ class Package:
                 mod=importlib.reload(mod)
             mods.append(mod)
         self.features,self.events,self.layers=mods
+        from data_transport import install
+        install(self.layers)
         self.sha=sha
 
 
@@ -72,11 +77,65 @@ def matrix_funding(base, funding, year):
     return "matrix_inputs_fallback_from_sealed_funding"
 
 
-def _read_range(cache,part,clock,first,last,columns=None):
+# night2-prices-r2 stored the entire first funding month for these two listings.
+# Confirmed with exact tar header, parquet footer and timestamp-column byte ranges.
+# (tar SHA256, declared first ms, physical first ms, physical count, pre-start count)
+FUNDING_RECEIPTS={
+    "SOLUSDT":("98463bb10e3ed4fea0f988e3aca866933a01ec4b604ef5e2f5e5e347885ff737",1600041600000,1600012800004,328,1),
+    "ZECUSDT":("4380c80da585f5d1caf4a121b025401a45fba32323ab8608bab9836ca03e2d04",1580860800000,1580803200001,995,2),
+}
+
+
+def raw_price_resolver(cache):
+    """Expose the strictly declared funding interval of the two audited immutable releases."""
+    clipped={}
+
+    @contextmanager
+    def resolve(part):
+        symbol=part.get("coin")
+        known=FUNDING_RECEIPTS.get(symbol)
+        expected_url=f"https://github.com/777gordey/rassvet-brain/releases/download/night2-prices-r2/{symbol}_2020.tar"
+        if part.get("member")!="funding.parquet" or not known or part.get("url")!=expected_url:
+            with cache.resolve(part) as opened:
+                yield opened
+            return
+        sha,start,physical_first,count,excluded=known
+        lo,hi=guard(part["start_ms"],part["end_ms"])
+        if (part.get("sha256"),lo,hi)!=(sha,start,1609459199999):
+            raise ValueError(f"{symbol} historical funding receipt identity mismatch")
+        if symbol not in clipped:
+            with cache.resolve(part) as opened:
+                pf=pq.ParquetFile(opened)
+                col=pf.schema.names.index("funding_ms")
+                stats=[pf.metadata.row_group(i).column(col).statistics for i in range(pf.num_row_groups)]
+                if not stats or not all(s and s.has_min_max for s in stats) or pf.metadata.num_rows!=count:
+                    raise ValueError(f"{symbol} historical funding footer differs from audited release")
+                first,last=guard(min(int(s.min) for s in stats),max(int(s.max) for s in stats))
+                if first!=physical_first or last!=1609430400010 or last>hi:
+                    raise ValueError(f"{symbol} historical funding footer clock differs from audited release")
+                table=pf.read()
+            clock=table.column("funding_ms")
+            t=clock.to_numpy()
+            if clock.null_count or not len(t) or not np.all(np.diff(t)>0):
+                raise ValueError(f"{symbol} invalid historical funding clock")
+            guard(int(t[0]),int(t[-1]))
+            if (int(t[0]),int(t[-1]),int(np.sum(t<lo)))!=(first,last,excluded):
+                raise ValueError(f"{symbol} historical funding rows differ from audited release")
+            table=table.filter(pc.greater_equal(clock,lo))
+            dest=BytesIO()
+            pq.write_table(table,dest)
+            clipped[symbol]=dest.getvalue()
+        guard(lo,hi)
+        with BytesIO(clipped[symbol]) as bounded:
+            yield bounded
+    return resolve
+
+
+def _read_range(resolve,part,clock,first,last,columns=None):
     """Limit both network parquet column chunks and decoded rows to the requested range."""
     guard(part["start_ms"],part["end_ms"])
     guard(first,last-1)
-    with cache.resolve(part) as opened:
+    with resolve(part) as opened:
         guard(first,last-1)
         pf=pq.ParquetFile(opened)
         if clock not in pf.schema_arrow.names:
@@ -109,6 +168,7 @@ class Market:
         self.work.mkdir(parents=True,exist_ok=True)
         self.pkg=package or Package(plan["study_sha"],self.work)
         self.cache=range_cache or RangeCache(self.work/"ranges",max_disk=1_000_000_000)
+        self.price_resolve=raw_price_resolver(self.cache)
         self.prices={}
         for r in plan["prices"]:
             sym=r.get("coin",r.get("symbol"))
@@ -219,7 +279,7 @@ class Market:
         if item.get("member")!=name:
             part.pop("offset",None)
             part.pop("size",None)
-        return _read_range(self.cache,part,clock,first,last,cols)
+        return _read_range(self.price_resolve,part,clock,first,last,cols)
 
     def raw(self,c,first,last,kind="bars",cols=None):
         if first>=last:

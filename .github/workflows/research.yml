@@ -3,7 +3,7 @@ run-name: ${{ inputs.tag }} [${{ inputs.stage }}]
 on:
   workflow_dispatch:
     inputs:
-      stage: {required: true, type: choice, options: [prices, metadata, quality, preflight, matrices, folds]}
+      stage: {required: true, type: choice, options: [prices, metadata, quality, transport, preflight, matrices, folds]}
       tag: {required: true, type: string}
       groups: {required: true, type: string}
       cap: {required: true, type: number, default: 10}
