@@ -52,6 +52,7 @@ class DecisionClocks:
         self.age_override=age_override
         self.years=defaultdict(dict)
         self.versions=defaultdict(set)
+        self.days=defaultdict(lambda:defaultdict(int))
         for coin,years in (overrides or {}).items():
             for year,millis in years.items():
                 self._accept(coin,int(year),int(millis))
@@ -70,6 +71,14 @@ class DecisionClocks:
                         self._accept(coin,year,default)
                     if p.get("version"):
                         self.versions[(coin,year)].add(str(p["version"]))
+                if kind=="dense":
+                    period=self.years[coin][first]
+                    a,b=p["start_ms"],p["end_ms"]
+                    regular=(a%period==0 and b%period==0 and p.get("rows")==1+(b-a)//period)
+                    for day in range(a//86_400_000,b//86_400_000+1):
+                        begin=max(a,day*86_400_000)
+                        end=min(b,(day+1)*86_400_000-period)
+                        self.days[coin][day]+=1+(end-begin)//period if regular and end>=begin else 0
         for key,versions in self.versions.items():
             if len(versions)>1:
                 raise ValueError(f"mixed scanner versions for {key}")
@@ -113,8 +122,12 @@ class DecisionClocks:
             for year,ms in self.years.get(coin,{}).items():
                 if begin<=year<=end:
                     versions=self.versions.get((coin,year),set())
+                    observed={d:n for d,n in self.days[coin].items()
+                              if _year(d)==year and first//86_400_000<=d<=(last-1)//86_400_000}
                     result[coin][str(year)]={"clock_ms":ms,"original_matrix_version":next(iter(versions),None),
-                                            "v1_clock_in_v2":self.default==5000 and ms==60_000}
+                                            "v1_clock_in_v2":self.default==5000 and ms==60_000,
+                                            "full_utc_days":sorted(d for d,n in observed.items() if n==86_400_000//ms),
+                                            "partial_utc_days":sorted(d for d,n in observed.items() if n!=86_400_000//ms)}
         return result
 
 

@@ -25,7 +25,7 @@ def compact_quarter(outdir):
     rec=q,dest,m,a,b
     inventories={(r["role"],r["branch"]):r for r in m["branches"]}
     stats=dict(quarter=q,version=version,training={},transfer={},paired={},unmatched_totals={},
-               coins={},years={},strata={},days={},regimes=[],excursions=[],equity={},
+               coins={},years={},strata={},days={},selected_by_coin_day={},regimes=[],excursions=[],equity={},
                available_branches=sorted(b for r,b in inventories if r=="training"))
     common=None
     sample=pd.DataFrame(columns=SAMPLE_FIELDS+["entry_ms","exit_ms","regime","expected_value_bp","feature_evidence","hash","year"])
@@ -42,13 +42,18 @@ def compact_quarter(outdir):
             extras=[k for k in ("expected_value_bp","feature_evidence") if k in schema]
             columns=list(dict.fromkeys(SAMPLE_FIELDS+slim+extras))
         else:
-            columns=slim
+            columns=slim+(["decision_ts_utc"] if branch=="selected" else [])
         frame=readfold(rec,"trades",filters=[("role","=",role),("branch","=",branch)],columns=columns)
         clean_trades(frame,rec,roles,role)
         declared=inventories[(role,branch)].get("counts",{}).get("completed",0)
         if len(frame)!=declared:
             raise ValueError(f"{q} {role}/{branch} ledger count {len(frame)} differs from manifest {declared}")
         stats[role][branch]=sums(frame)
+        if branch=="selected" and len(frame):
+            decision_day=pd.DatetimeIndex(pd.to_datetime(frame.decision_ts_utc,utc=True)).as_unit("ms").asi8//DAY
+            for (coin,day),g in frame.groupby(["coin",decision_day]):
+                agg=sums(g)
+                stats["selected_by_coin_day"][f"{role}:{coin}:{day}"]={k:agg[k] for k in ("n","net","fees","fund")}
         if role=="training" and branch in {f"v{x}" for x in range(1,8)}:
             ids=set(frame.trade_id)
             common=ids if common is None else common.intersection(ids)

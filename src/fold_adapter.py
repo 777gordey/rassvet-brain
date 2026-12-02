@@ -7,6 +7,15 @@ from ranges import RangeCache
 def make_inputs(plan,quarter,workdir):
     roles=plan["roles"];prices=plan["prices"];parts=list(plan["parts"])
     if not parts:raise ValueError("empty upstream matrix index")
+    bindings=plan.get("unit_binding",{})
+    if bindings:
+        for p in parts:
+            if p.get("kind") not in {"events","dense","native","seconds"}:
+                continue
+            k=f"{p['coin']}:{p['year']}"
+            bound=bindings.get(k)
+            if not bound or any(p.get(f)!=bound.get(f) for f in ("version","source","study_sha")):
+                raise ValueError(f"{k}: immutable matrix part differs from its declared origin")
     features=set();has_pullback=False
     for p in parts:
         features.update(p.get("feature_cols",p.get("features",[])))
@@ -22,11 +31,12 @@ def make_inputs(plan,quarter,workdir):
     features=sorted(features)
     if not features:raise ValueError("missing explicit point-in-time model features")
     cache=RangeCache(Path(workdir)/"range_cache")
-    from matrix_bridge import prefix_checker
-    check=prefix_checker(plan,cache,workdir)
+    from mixed_prefix import bind_prefix
+    check=bind_prefix(plan,cache,workdir)
     step=5000 if plan.get("matrix_version")=="v2" else 60000
     ticks={s:float(t) for s,t in plan["ticks"].items()}
     kwargs={}
     if plan.get("select_horizon"):kwargs["horizon_selection"]=True
-    bundle=FoldInputs(parts,features,ticks=ticks,roles=roles,resolve=cache.resolve,truncate=check,step_ms=step)
+    bundle=FoldInputs(parts,features,ticks=ticks,roles=roles,resolve=cache.resolve,truncate=check,step_ms=step,
+                      clock_by_coin_year=plan.get("clock_by_coin_year"))
     return bundle,features,dict(has_pullback=has_pullback,**kwargs)
