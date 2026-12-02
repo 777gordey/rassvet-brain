@@ -38,6 +38,7 @@ def main():
     if not re.fullmatch(r"[a-zA-Z0-9._-]+",a.tag+a.job+a.stage):raise ValueError("unsafe dispatch ID")
     # plan contains bounded URLs/period metadata, never shell commands.
     plan=json.loads(Path(a.plan).read_text())
+    if a.job.isdigit(): a.job=list(plan["groups"])[int(a.job)]
     rows=[]; dest=Path("result");dest.mkdir(exist_ok=True)
     if a.stage=="prices":
         from price_pack import pack
