@@ -40,6 +40,84 @@ def _month_start(day):
     return int(t.replace(day=1).timestamp()*1000)
 
 
+@lru_cache(maxsize=4096)
+def _year(day):
+    return datetime.fromtimestamp(day*86400,timezone.utc).year
+
+
+class DecisionClocks:
+    """Actual scanner clock by symbol/year, from immutable matrix member declarations."""
+    def __init__(self,store,default,overrides,age_override):
+        self.default=default
+        self.age_override=age_override
+        self.years=defaultdict(dict)
+        self.versions=defaultdict(set)
+        for coin,years in (overrides or {}).items():
+            for year,millis in years.items():
+                self._accept(coin,int(year),int(millis))
+        for (kind,coin),items in store.parts.items():
+            if kind not in ("events","dense"):
+                continue
+            for p in items:
+                first=_year(p["start_ms"]//86_400_000)
+                last=_year(p["end_ms"]//86_400_000)
+                if "year" in p and not first==last==int(p["year"]):
+                    raise ValueError(f"{coin}: scanner member outside declared year")
+                for year in range(first,last+1):
+                    if "clock_ms" in p:
+                        self._accept(coin,year,int(p["clock_ms"]))
+                    elif year not in self.years[coin]:
+                        self._accept(coin,year,default)
+                    if p.get("version"):
+                        self.versions[(coin,year)].add(str(p["version"]))
+        for key,versions in self.versions.items():
+            if len(versions)>1:
+                raise ValueError(f"mixed scanner versions for {key}")
+            period=self.years[key[0]][key[1]]
+            if ("v1" in versions and period!=60_000) or ("v2" in versions and period!=5000):
+                raise ValueError(f"{key}: original matrix version and clock disagree")
+
+    def _accept(self,coin,year,period):
+        if period not in (5000,60_000) or self.years[coin].get(year,period)!=period:
+            raise ValueError(f"{coin}/{year}: scanner period missing or contradictory")
+        self.years[coin][year]=period
+
+    def at(self,coin,t):
+        return self.years.get(coin,{}).get(_year(int(t)//86_400_000),self.default)
+
+    def many(self,coin,ts):
+        years=ts.astype("datetime64[ms]").astype("datetime64[Y]").astype(np.int64)+1970
+        unique,inverse=np.unique(years,return_inverse=True)
+        return np.array([self.years.get(coin,{}).get(int(year),self.default) for year in unique])[inverse]
+
+    def age(self,coin,t):
+        if self.age_override is None:
+            return self.at(coin,t)
+        custom=self.age_override.get(coin) if isinstance(self.age_override,dict) else self.age_override
+        if isinstance(custom,dict):
+            year=_year(int(t)//86_400_000)
+            custom=custom.get(year,custom.get(str(year)))
+        return self.at(coin,t) if custom is None else int(custom)
+
+    def max_age(self,coin):
+        values=self.age_override.get(coin) if isinstance(self.age_override,dict) else self.age_override
+        if isinstance(values,dict):
+            return max([60_000,*map(int,values.values())])
+        return max(60_000,int(values or 0))
+
+    def coverage(self,coins,first,last):
+        begin,end=_year(first//86_400_000),_year((last-1)//86_400_000)
+        result={}
+        for coin in sorted(coins):
+            result[coin]={}
+            for year,ms in self.years.get(coin,{}).items():
+                if begin<=year<=end:
+                    versions=self.versions.get((coin,year),set())
+                    result[coin][str(year)]={"clock_ms":ms,"original_matrix_version":next(iter(versions),None),
+                                            "v1_clock_in_v2":self.default==5000 and ms==60_000}
+        return result
+
+
 class NativeClock:
     def __init__(self,tf,anchor):
         found=re.fullmatch(r"([1-9][0-9]*)([smhdwM])",tf)
@@ -250,7 +328,8 @@ class EventSource:
         # Exact closed scanner clock. Looking up the preceding sparse event would
         # delay by an outcome-dependent duration and invalidate the leak attack.
         src=[s[5:] for s in cols]
-        compare=frame.decision_ms.to_numpy()-self.owner.step_ms
+        ts=frame.decision_ms.to_numpy(np.int64)
+        compare=ts-self.owner.decision_clocks.many(coin,ts)
         a,b=max(0,int(compare.min())),int(compare.max())+1
         dense=self.owner.store.read("dense",coin,a,b,["decision_ms",*src],times=np.unique(compare))
         blocks=[d for d in dense]
@@ -338,8 +417,8 @@ class EventSource:
 
 class DenseCursor:
     def __init__(self,owner,coin,a,b,cols):
-        self.step=owner.step_ms
-        self.age=owner.dense_age_ms(coin)
+        self.clock=owner.decision_clocks
+        self.lookback=60_000+self.clock.max_age(coin)
         groups=defaultdict(list)
         self.want=set()
         for col in cols:
@@ -351,22 +430,27 @@ class DenseCursor:
         self.natives=[NativeCursor(owner,coin,tf,group,a,b) for tf,group in groups.items()]
         self.base=list(dict.fromkeys(c[5:] if c.startswith("lag1_") else c for c in self.want))
         cols=list(dict.fromkeys(["decision_ms",*self.base,*[c for c in self.want if c.startswith("lag1_")]]))
-        self.it=owner.store.records("dense",coin,max(0,a-self.step-self.age),b,cols,required=["decision_ms"])
+        self.it=owner.store.records("dense",coin,max(0,a-self.lookback),b,cols,required=["decision_ms"])
         self.next=next(self.it,None)
         self.history=deque()
+        self.last_closed=None
+        self.last_values={}
 
     def at(self,t,coin):
         while self.next is not None and self.next["decision_ms"]<=t:
             self.history.append(self.next)
             self.next=next(self.it,None)
-        oldest=t-self.step-self.age
+        oldest=t-self.lookback
         while self.history and self.history[0]["decision_ms"]<=oldest:
             self.history.popleft()
         if not self.history:
             return None
         row=self.history[-1]
-        if t-row["decision_ms"]>=self.age:
+        closed=row["decision_ms"]
+        if t-closed>=self.clock.age(coin,closed):
             return None
+        if self.last_closed==closed:
+            return dict(self.last_values,decision_ms=t)
         rec={"coin":coin,"decision_ms":t}
         prior=None
         for c in self.want:
@@ -376,32 +460,36 @@ class DenseCursor:
                 v=row.get(c,np.nan)
                 if not pd.notna(v):
                     if prior is None:
-                        prior=next((x for x in reversed(self.history)
-                                    if 0<=t-self.step-x["decision_ms"]<self.age),{})
+                        expected=closed-self.clock.at(coin,closed)
+                        prior=next((x for x in reversed(self.history) if x["decision_ms"]==expected),{})
                     v=prior.get(c[5:],np.nan)
                 rec[c]=v
         for native in self.natives:
-            native.update(t,rec)
+            native.update(closed,rec)
+        self.last_closed=closed
+        self.last_values=rec
         return rec
 
 
 class NativeCursor:
     def __init__(self,owner,coin,tf,cols,a,b):
         self.clock=owner.native_clock(coin,tf)
-        self.step=owner.step_ms
+        self.scanner=owner.decision_clocks
+        self.coin=coin
         self.cols=[(c,c[5:] if c.startswith("lag1_") else c,c.startswith("lag1_")) for c in cols]
         fields=list(dict.fromkeys(["decision_ms",*[base for _,base,_ in self.cols]]))
-        self.it=owner.store.records("native:"+tf,coin,max(0,a-self.step-self.clock.width),b,fields,["decision_ms"])
+        self.it=owner.store.records("native:"+tf,coin,max(0,a-60_000-self.clock.width),b,fields,["decision_ms"])
         self.next=next(self.it,None)
         self.history={}
 
     def update(self,t,dest):
         now=self.clock.one(t)
-        lag=self.clock.one(t-self.step)
+        lag=self.clock.one(t-self.scanner.at(self.coin,t))
         while self.next is not None and self.next["decision_ms"]<=t:
             self.history[self.next["decision_ms"]]=self.next
             self.next=next(self.it,None)
-        while self.history and next(iter(self.history))<lag:
+        earliest=self.clock.one(t-60_000)
+        while self.history and next(iter(self.history))<earliest:
             self.history.pop(next(iter(self.history)))
         for name,base,delayed in self.cols:
             dest[name]=self.history.get(lag if delayed else now,{}).get(base,np.nan)
@@ -413,6 +501,9 @@ class BarsSource:
         self.cols=[]
         self.allowed=set(owner.roles)
         self.last_diagnostics={}
+
+    def decision_clock_coverage(self,first,last):
+        return self.owner.decision_clocks.coverage(self.owner.roles,first,last)
 
     def set_features(self,cols):
         self.cols=tuple(dict.fromkeys(cols))
@@ -517,7 +608,7 @@ class BarsSource:
 
 class FoldInputs:
     def __init__(self,parts,feature_cols,*,ticks,roles,resolve=None,truncate=None,
-                 step_ms=60_000,event_filter=None,target_map=None,dense_step_ms=None):
+                 step_ms=60_000,event_filter=None,target_map=None,dense_step_ms=None,clock_by_coin_year=None):
         if step_ms not in (5000,60000):
             raise ValueError("research scanner requires 1m or 5s decision clock")
         self.store=TableStore(parts,resolve)
@@ -528,7 +619,7 @@ class FoldInputs:
         self.step_ms=step_ms
         self.event_filter=event_filter
         self.target_map=target_map or {}
-        self.dense_step_ms=dense_step_ms
+        self.decision_clocks=DecisionClocks(self.store,step_ms,clock_by_coin_year,dense_step_ms)
         self.clocks={}
         self.events=EventSource(self)
         self.bars=BarsSource(self)
@@ -563,7 +654,7 @@ class FoldInputs:
         ts=events.decision_ms.to_numpy(np.int64)
         for tf,group in groups.items():
             clock=self.native_clock(coin,tf)
-            cur,lag=clock.many(ts),clock.many(ts-self.step_ms)
+            cur,lag=clock.many(ts),clock.many(ts-self.decision_clocks.many(coin,ts))
             select=np.unique(np.r_[cur,lag]) if any(c.startswith("lag1_") for c in group) else np.unique(cur)
             fields=list(dict.fromkeys(["decision_ms",*[c[5:] if c.startswith("lag1_") else c for c in group]]))
             found=list(self.store.read("native:"+tf,coin,max(0,int(select.min())),int(select.max())+1,
@@ -579,14 +670,6 @@ class FoldInputs:
                 base=name[5:] if delayed else name
                 values[name]=native[base].reindex(lag if delayed else cur).to_numpy(np.float32)
         return pd.concat([events.drop(columns=list(values),errors="ignore"),pd.DataFrame(values,index=events.index)],axis=1)
-
-    def dense_age_ms(self,coin):
-        if self.dense_step_ms is not None:
-            return self.dense_step_ms[coin] if isinstance(self.dense_step_ms,dict) else self.dense_step_ms
-        values={x.get("clock_ms",self.step_ms) for x in self.store.parts.get(("dense",coin),[])}
-        if len(values)>1:
-            raise ValueError(f"{coin}: mixed declared dense feature intervals need explicit freshness by source")
-        return next(iter(values),self.step_ms)
 
     def run(self,quarter,outdir,*,sim_commit,on_provisional=None,**opts):
         from evaluate_quarter import evaluate_quarter

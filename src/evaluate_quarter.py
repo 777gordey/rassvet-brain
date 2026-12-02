@@ -238,6 +238,8 @@ def evaluate_quarter(events,feature_cols,bars_for,quarter,roles,output_dir,*,tic
             return prev
     doc=dict(status="RUNNING",quarter=quarter,version=version,sim_commit=sim_commit,roles=roles,
              oos_start_ms=start,oos_end_ms=end,seed=seed,features_supplied=len(feature_cols))
+    if hasattr(bars_for,"decision_clock_coverage"):
+        doc["decision_clock_coverage"]=bars_for.decision_clock_coverage(start,end)
     atomic_json(mf,doc)
     registry=Registry(out/"model_fit_registry.jsonl",quarter,version)
     try:

@@ -75,6 +75,27 @@ class RangeCache:
         return self.bundles[url]
     @contextmanager
     def resolve(self,part):
+        marks=part.get("observed_funding_marks",{})
+        if part.get("member")=="funding.parquet" and marks:
+            import pyarrow.parquet as pq
+            import pyarrow as pa
+            import pandas as pd
+            import json
+            a,b=guard(part["start_ms"],part["end_ms"])
+            ident=hashlib.sha256((part["url"]+json.dumps(marks,sort_keys=True)).encode()).hexdigest()
+            dest=self.root/(ident+"_funding.parquet")
+            if not dest.exists():
+                raw=dict(part);raw.pop("observed_funding_marks")
+                with self.resolve(raw) as stream:
+                    guard(a,b)
+                    frame=pq.read_table(stream).to_pandas()
+                if len(frame):guard(frame.funding_ms.min(),frame.funding_ms.max())
+                explicit=frame.funding_ms.astype(str).map(marks)
+                frame["mark"]=explicit.combine_first(frame["mark"]) if "mark" in frame else explicit
+                frame.to_parquet(dest,index=False)
+            guard(a,b)
+            with dest.open("rb") as f:yield f
+            return
         a,b=guard(part["start_ms"],part["end_ms"]);url=part["url"]
         if part.get("member"):
             if "offset" in part:offset,size=int(part["offset"]),int(part["size"])
