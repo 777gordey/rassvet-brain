@@ -19,11 +19,12 @@ def _safe_error(exc):
     s=re.sub(r"(?i)(authorization|access_token|token|password|signature)(\s*[:=]\s*)[^\s,;]+",r"\1\2[redacted]",s)
     return s[:800]
 
-def _matrix_evidence(tag,job,unit,attempt,status,**extra):
-    row=dict(kind="matrix_attempt",status=status,attempt=attempt,unit=unit,dispatch_tag=tag,
+def _attempt_evidence(stage,tag,job,unit,attempt,status,**extra):
+    coord=(f"{unit['coin']}_{unit['year']}" if stage=="matrices" else unit["quarter"])
+    row=dict(kind="matrix_attempt" if stage=="matrices" else "fold_attempt",status=status,attempt=attempt,unit=unit,dispatch_tag=tag,
              code_revision=os.environ.get("GITHUB_SHA"),**extra)
     with tempfile.TemporaryDirectory() as temp:
-        path=Path(temp)/f"unit_matrices_{job}_{unit['coin']}_{unit['year']}_{attempt:02}_{status}.json.gz"
+        path=Path(temp)/f"unit_{stage}_{job}_{coord}_{attempt:02}_{status}.json.gz"
         payload=json.dumps([row],ensure_ascii=False,separators=(",",":")).encode()
         path.write_bytes(gzip.compress(payload,mtime=0))
         upload(tag,path)
@@ -77,10 +78,10 @@ def run_units(stage,job,plan,tag):
     for unit in group:
         if time.time()>=deadline:
             result.append(dict(status="DEADLINE",unit=unit));continue
-        begin=int(unit.get("attempt_start",1)) if stage=="matrices" else 1
-        count=int(unit.get("attempt_limit",6-begin)) if stage=="matrices" else 5
+        begin=int(unit.get("attempt_start",1))
+        count=int(unit.get("attempt_limit",6-begin))
         if not (1<=begin<=5 and 1<=count<=6-begin):
-            raise ValueError("matrix retry exceeds the registered per-unit budget")
+            raise ValueError("retry exceeds the registered per-unit budget")
         for attempt in range(begin-1,begin+count-1):
             try:
                 if hasattr(signal,"alarm"):signal.alarm(max(1,int(deadline-time.time())))
@@ -88,9 +89,10 @@ def run_units(stage,job,plan,tag):
                 os.environ["BRAIN_MATRIX_RETRY_BATCH"]="1" if stage=="matrices" and attempt>=2 else "0"
                 with tempfile.TemporaryDirectory() as tmp:
                     work=Path(tmp)
+                    if stage in ("matrices","folds"):
+                        result.append(_attempt_evidence(stage,tag,job,unit,attempt+1,"STARTED",
+                            io_mode=os.environ["BRAIN_IO_MODE"],small_output_batches=stage=="matrices" and attempt>=2))
                     if stage=="matrices":
-                        result.append(_matrix_evidence(tag,job,unit,attempt+1,"STARTED",
-                            io_mode=os.environ["BRAIN_IO_MODE"],small_output_batches=attempt>=2))
                         from matrix_bridge import build_unit
                         rows=build_unit(unit,plan,tag,work,upload)
                         for row in rows:
@@ -98,6 +100,7 @@ def run_units(stage,job,plan,tag):
                                 row.update(attempt=attempt+1,code_revision=os.environ.get("GITHUB_SHA"))
                     elif stage=="folds":
                         rows=fold(unit,plan,tag,work)
+                        rows=[dict(r,attempt=attempt+1,code_revision=os.environ.get("GITHUB_SHA")) for r in rows]
                     else:raise ValueError("unsupported stage")
                     if stage in ("matrices","folds"):
                         name=f"unit_{stage}_{job}_{unit.get('coin',unit.get('quarter','unit'))}_{unit.get('year','fold')}.json.gz"
@@ -117,9 +120,9 @@ def run_units(stage,job,plan,tag):
                 issue=dict(status=status,attempt=attempt+1,unit=unit,error=err,error_type=type(exc).__name__,
                            code_revision=os.environ.get("GITHUB_SHA"),dispatch_tag=tag)
                 result.append(issue)
-                if stage=="matrices":
+                if stage in ("matrices","folds"):
                     try:
-                        _matrix_evidence(tag,job,unit,attempt+1,status,error=err,error_type=type(exc).__name__)
+                        _attempt_evidence(stage,tag,job,unit,attempt+1,status,error=err,error_type=type(exc).__name__)
                     except Exception as receipt_error:
                         print(f"Matrix attempt evidence upload failed: {_safe_error(receipt_error)}",flush=True)
                 if terminal:break
