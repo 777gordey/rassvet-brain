@@ -55,6 +55,22 @@ def main():
                 except Exception as e:
                     rows.append(dict(coin=sym,year=year,attempt=i+1,error=str(e)[:800],status="FAILED_ATTEMPT" if i<4 else "FAILED"))
                     if i<4:time.sleep(2**i)
+    elif a.stage=="preflight":
+        import pyarrow.parquet as pq
+        from ranges import RangeCache
+        cache=RangeCache(Path("range_smoke"))
+        ref=dict(plan["bounded_ref"],member="bars.parquet")
+        with cache.resolve(ref) as f:
+            guard(ref["start_ms"],ref["end_ms"])
+            file=pq.ParquetFile(f)
+            block=next(file.iter_batches(batch_size=3,columns=["ts_ms","open","close"]))
+            guard(min(block.column(0).to_pylist()),max(block.column(0).to_pylist()))
+        env=dict(os.environ,PYTHONPATH=str(Path.cwd())+os.pathsep+str(Path("src").resolve()))
+        for script,args in (("simulator_selfcheck.py",[]),("evaluate_instrument.py",["src/simulator_check_population.json","src/model_instrument_independent.json"]),("models_input_check.py",[]),("models_synthetic_check.py",[])):
+            subprocess.run([sys.executable,"src/"+script,*args],env=env,check=True)
+        for file in ("simulator_instrument.json","model_instrument_independent.json","model_input_integration.json","model_synthetic_integration.json"):
+            upload(a.tag,Path("src")/file)
+        rows=[dict(status="OK",kind="preflight",remote_range_rows=len(block),synthetic_checks=4)]
     elif a.stage=="metadata":
         from tick_probe import tick_probe
         for sym in plan["groups"][a.job]:

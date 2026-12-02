@@ -146,6 +146,19 @@ class Mechanics(unittest.TestCase):
         self.assertAlmostEqual(t["pnl_cash"],-t["margin"]-t["fee_cash"]-t["funding_cash"])
         self.assertAlmostEqual(p.wallet,10000+t["pnl_cash"])
         self.assertGreater(p.wallet,0)
+        # A non-boundary settlement changes cash at the observed time; it does not
+        # manufacture an execution clock or a second opportunity to use the open.
+        bar0=bar(0,100,100,100,100)
+        bar1=bar(1,100,100,100,100)
+        ts=bar0.ts_ms+17
+        p=Portfolio(10000,{COIN:.01},"fixture")
+        p.step({COIN:bar0},[s],funding={COIN:[(ts,.001,100.)]})
+        p.step({COIN:bar1})
+        t=p.finish(reason="FOLD_END")[0]
+        self.assertEqual(t["funding_legs"][0]["ts_ms"],ts)
+        self.assertAlmostEqual(t["funding_cash"],t["size"]*100*.001)
+        self.assertTrue(t["funding_order_unresolved"])
+        self.assertEqual(p.counts["interior_funding_events"],1)
 
     def test_partial_and_trailing(self):
         s=sig(exit_variant=2,target_bp=100,stop_bp=500)

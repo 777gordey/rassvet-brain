@@ -1,0 +1,97 @@
+"""Worker execution for matrix preparation and chronological quarter replay."""
+from datetime import datetime, timezone
+from pathlib import Path
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tarfile
+import tempfile
+import time
+from sealed import guard, get_bytes, SEAL
+from job import REPO, upload
+
+def compact_result(quarter,version,path,tag):
+    """Ship detailed ledgers remotely; the PC fetches only the compact archive."""
+    mf=json.loads((path/"quarter_manifest.json").read_text())
+    out=[]
+    small=[p for p in path.iterdir() if p.name.startswith("pc_") or p.name in ("quarter_manifest.json","model_fit_registry.jsonl")]
+    heavy=[p for p in path.iterdir() if p.is_file() and p not in small]
+    for category,files in (("compact",small),("ledger",heavy)):
+        groups=[];group=[];size=0
+        for f in files:
+            fs=f.stat().st_size
+            if fs>1_850_000_000:
+                # The full ledgers remain independently reconstructible; do not drop large files.
+                with f.open("rb") as stream:
+                    for part in range((fs+799_999_999)//800_000_000):
+                        dest=path.parent/f"{version}_{quarter}_{f.name}.part{part:03d}"
+                        with dest.open("wb") as target:
+                            left=800_000_000
+                            while left and (buf:=stream.read(min(left,1<<20))):
+                                target.write(buf);left-=len(buf)
+                        upload(tag,dest)
+                        out.append(dict(status="OK",kind=category+"_part",quarter=quarter,version=version,asset=dest.name,size=dest.stat().st_size,original=f.name,part=part))
+                continue
+            if group and size+fs>1_650_000_000:
+                groups.append(group);group=[];size=0
+            group.append(f);size+=fs
+        if group:groups.append(group)
+        for i,group in enumerate(groups):
+            dest=path.parent/f"{category}_{version}_{quarter}_{i:02}.tar.gz"
+            with tarfile.open(dest,"w:gz",compresslevel=1) as tar:
+                for f in group:tar.add(f,arcname=f.name)
+            upload(tag,dest)
+            out.append(dict(status="OK",kind=category,quarter=quarter,version=version,asset=dest.name,size=dest.stat().st_size,
+                      sha256=hashlib.file_digest(dest.open("rb"),"sha256").hexdigest(),quarter_status=mf.get("status"),reason=mf.get("reason")))
+    return out
+def run_units(stage,job,plan,tag):
+    if "index_asset" in plan:
+        ref=plan["index_asset"]
+        data=get_bytes(ref["url"],ref["start_ms"],ref["end_ms"])
+        if hashlib.sha256(data).hexdigest()!=ref["sha256"]:raise ValueError("matrix registry index SHA mismatch")
+        plan["parts"]=json.loads(gzip.decompress(data))
+    result=[];group=plan["groups"][job]
+    for unit in group:
+        if stage=="folds" and time.time()>=datetime(2026,12,2,20,30,tzinfo=timezone.utc).timestamp():
+            result.append(dict(status="DEADLINE",unit=unit));continue
+        for attempt in range(5):
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    work=Path(tmp)
+                    if stage=="matrices":
+                        from matrix_bridge import build_unit
+                        rows=build_unit(unit,plan,tag,work,upload)
+                    elif stage=="folds":
+                        rows=fold(unit,plan,tag,work)
+                    else:raise ValueError("unsupported stage")
+                    result.extend(rows)
+                    break
+            except Exception as exc:
+                import traceback
+                traceback.print_exc(limit=10)
+                result.append(dict(status="FAILED" if attempt==4 else "FAILED_ATTEMPT",attempt=attempt+1,unit=unit,error=str(exc)[:800]))
+                if attempt<4:time.sleep(2**attempt)
+    return result
+def fold(unit,plan,tag,work):
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from fold_inputs import FoldInputs
+    from ranges import RangeCache
+    from fold_adapter import make_inputs
+    quarter=unit["quarter"];version=plan["version"]
+    if not plan.get("instrument_verified") or plan.get("prereg_commit")!="7e7821d":raise ValueError("instrument or prereg missing")
+    bundle,features,extras=make_inputs(plan,quarter,work)
+    out=work/"quarter"
+    kwargs=dict(sim_commit=os.environ["GITHUB_SHA"],version=version,seed=20261202,
+                primary=int(plan.get("horizon",15)),forced_variant=None if plan.get("unlock_exits") else 1,
+                has_pullback=bool(extras.get("has_pullback")),horizon_selection=bool(extras.get("horizon_selection")),regime_split=bool(plan.get("regime_split")))
+    try:
+        bundle.run(quarter,out,**kwargs)
+    except Exception:
+        if (out/"quarter_manifest.json").exists():
+            import traceback
+            traceback.print_exc(limit=4)
+        raise
+    return compact_result(quarter,version,out,tag)

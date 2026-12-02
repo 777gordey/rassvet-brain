@@ -153,6 +153,7 @@ class Position:
     intrabar: bool = False
     legs: list = field(default_factory=list)
     funding_legs: list = field(default_factory=list)
+    funding_order_unresolved: bool = False
 
     @property
     def margin(self):
@@ -184,6 +185,7 @@ class Portfolio:
         self.prices = {}
         self.open_bars = {}
         self.ends = []
+        self.funding_events = []
         self.last = {}
         self.trades = []
         self.counts = Counter()
@@ -313,6 +315,8 @@ class Portfolio:
                  funding_legs=p.funding_legs,mark_observed=p.had_mark,mark_path_unresolved=p.mark_path_unresolved,
                  maker_notional=(notion if p.kind=="limit" else 0)+sum(x["qty"]*x["price"] for x in p.legs if x["kind"]=="limit"),
                  turnover_notional=notion+sum(x["qty"]*x["price"] for x in p.legs))
+        if p.funding_order_unresolved:
+            r["funding_order_unresolved"]=True
         self.trades.append(r)
         self.counts["completed"] += 1
         if self.monitor is not None:
@@ -419,12 +423,28 @@ class Portfolio:
         self.last[coin] = bar
 
     def _advance(self, through):
-        while self.ends and self.ends[0][0] <= through:
-            end=self.ends[0][0]
+        while self.ends or self.funding_events:
+            end=min(self.ends[0][0] if self.ends else math.inf,
+                    self.funding_events[0][0] if self.funding_events else math.inf)
+            if end>through:
+                break
+            while self.funding_events and self.funding_events[0][0]==end:
+                ts,coin,rate,mark=heapq.heappop(self.funding_events)
+                self._fund(coin,ts,rate,mark,interior=True)
+                self.prices[coin]=mark
             while self.ends and self.ends[0][0] == end:
                 _,coin=heapq.heappop(self.ends)
                 self._settle(coin,self.open_bars.pop(coin))
             self._valuation(end)
+
+    def _fund(self,coin,ts,rate,mark,interior):
+        self.counts["interior_funding_events" if interior else "boundary_funding_events"]+=1
+        for p in self.by_coin[coin].values():
+            charge=p.signal.side*p.qty*mark*rate
+            p.funding+=charge
+            p.funding_legs.append(dict(ts_ms=ts,rate=rate,mark=mark,qty=p.qty,cash=charge))
+            p.funding_order_unresolved |= interior
+            self.wallet-=charge
 
     def step(self, bars: Mapping[str,Bar], signals=(), funding=None, exit_prob=None, close_ids=None):
         if not bars:
@@ -442,16 +462,24 @@ class Portfolio:
         self.last_step=ts
         for coin,bar in bars.items():
             self.prices[coin]=bar.mark_open if bar.mark_open is not None else bar.open
-        for coin,(rate,mark) in (funding or {}).items():
-            if coin in self.open_bars:
-                raise ValueError("Split trade bar at the exact funding timestamp")
-            if not math.isfinite(rate) or not 0 < mark < math.inf:
-                raise ValueError("Invalid funding value")
-            for p in self.by_coin[coin].values():
-                charge=p.signal.side*p.qty*mark*rate
-                p.funding += charge
-                p.funding_legs.append(dict(ts_ms=ts,rate=rate,mark=mark,qty=p.qty,cash=charge))
-                self.wallet -= charge
+        for coin,records in (funding or {}).items():
+            if coin not in bars:
+                raise ValueError("Supply the containing trade bar with each funding event")
+            # A legacy pair is one boundary settlement. A list of triples embeds
+            # exact settlement times without inventing tradable bars or quotes.
+            if len(records)==2 and not isinstance(records[0],(tuple,list)):
+                records=[(ts,*records)]
+            times=set()
+            for when,rate,mark in records:
+                if when in times or not ts<=when<=bars[coin].end_ms:
+                    raise ValueError("Duplicate or out-of-interval funding timestamp")
+                if not math.isfinite(rate) or not 0 < mark < math.inf:
+                    raise ValueError("Invalid funding value")
+                times.add(when)
+                if when==ts:
+                    self._fund(coin,when,rate,mark,interior=False)
+                else:
+                    heapq.heappush(self.funding_events,(when,coin,rate,mark))
         self._valuation(ts)
         for sig in sorted(signals,key=lambda s:(s.coin,s.trade_id)):
             sig.validate()

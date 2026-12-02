@@ -8,3 +8,4 @@ requests
 matplotlib
 duckdb
 zstandard
+numba
